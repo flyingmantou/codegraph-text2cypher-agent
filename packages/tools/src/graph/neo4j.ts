@@ -49,17 +49,33 @@ export async function createNeo4jAdapter(config: GraphConfig): Promise<GraphPort
   const toEdge = (value: any): GraphEdge => ({ id: String(value.elementId ?? value.identity?.toString()), source: String(value.startNodeElementId ?? value.start?.toString()), target: String(value.endNodeElementId ?? value.end?.toString()), type: value.type, properties: scalar(value.properties ?? {}) });
   const normalize = (result: DriverResult, cap: number, durationMs: number): ExecutionResult => {
     const nodes = new Map<string, GraphNode>(); const edges = new Map<string, GraphEdge>();
+    const collectNode = (value: any): GraphNode => {
+      const node = toNode(value);
+      nodes.set(node.id, node);
+      return node;
+    };
+    const collectEdge = (value: any): GraphEdge => {
+      const edge = toEdge(value);
+      edges.set(edge.id, edge);
+      return edge;
+    };
     const transform = (value: any, depth = 0): any => {
       if (depth > 15) return '[nested value omitted]';
       if (value == null || typeof value !== 'object') return value;
       if (neo4j.isInt(value)) return scalar(value);
-      if (Array.isArray(value.labels) && value.properties) { const n = toNode(value); nodes.set(n.id, n); return n; }
-      if (typeof value.type === 'string' && value.properties && (value.startNodeElementId != null || value.start != null)) { const e = toEdge(value); edges.set(e.id, e); return e; }
+      if (Array.isArray(value.labels) && value.properties) return collectNode(value);
+      if (typeof value.type === 'string' && value.properties && (value.startNodeElementId != null || value.start != null)) return collectEdge(value);
       if (Array.isArray(value.segments)) {
-        const pathNodes = new Map<string, GraphNode>(); const pathEdges = new Map<string, GraphEdge>();
-        for (const item of [value.start, value.end]) if (item) { const n = transform(item, depth + 1); pathNodes.set(n.id, n); }
-        for (const segment of value.segments) { for (const item of [segment.start, segment.end]) { const n = transform(item, depth + 1); pathNodes.set(n.id, n); } const e = transform(segment.relationship, depth + 1); pathEdges.set(e.id, e); }
-        return { nodes: [...pathNodes.values()], edges: [...pathEdges.values()] };
+        const { segments } = value;
+        if (segments.length === 0) return { nodes: value.start ? [collectNode(value.start)] : [], edges: [] };
+
+        const pathNodes = [collectNode(segments[0].start)];
+        const pathEdges: GraphEdge[] = [];
+        for (const segment of segments) {
+          pathNodes.push(collectNode(segment.end));
+          pathEdges.push(collectEdge(segment.relationship));
+        }
+        return { nodes: pathNodes, edges: pathEdges };
       }
       if (Array.isArray(value)) return value.map(v => transform(v, depth + 1));
       if (value.constructor?.name !== 'Object' && value.constructor?.name) return scalar(value);
