@@ -120,7 +120,9 @@ export async function resolvePlannedEntities(options: {
       });
       if (index === 0) {
         primaryEntity = selected;
-        lockedEntityId = selected.id;
+        if (planned.length === 1 && (schema.source === 'fixture' || selected.label !== '微服务')) {
+          lockedEntityId = selected.id;
+        }
       }
       continue;
     }
@@ -136,8 +138,8 @@ export async function resolvePlannedEntities(options: {
       });
       if (index === 0) {
         primaryEntity = selected;
-        // Lock ToolContext.selectedEntityId on fixture mode so canonical fixture templates bind entityId.
-        if (schema.source === 'fixture') lockedEntityId = selected.id;
+        // Lock ToolContext.selectedEntityId on single-entity fixture mode so canonical fixture templates bind entityId.
+        if (planned.length === 1 && schema.source === 'fixture') lockedEntityId = selected.id;
       }
       continue;
     }
@@ -181,9 +183,9 @@ export async function resolvePlannedEntities(options: {
     });
     if (index === 0) {
       primaryEntity = selected;
-      // Lock ToolContext.selectedEntityId when interactive disambiguation selected a concrete node
-      // (except for `微服务` where MQ queries filter on `method.serviceContexts` rather than matching the service node).
-      if (schema.source === 'fixture' || selected.label !== '微服务') {
+      // Lock ToolContext.selectedEntityId only for single-entity queries on non-service nodes (or fixture mode)
+      // so multi-entity comparisons and `serviceContexts`-based microservice queries are not falsely blocked.
+      if (planned.length === 1 && (schema.source === 'fixture' || selected.label !== '微服务')) {
         lockedEntityId = selected.id;
       }
     }

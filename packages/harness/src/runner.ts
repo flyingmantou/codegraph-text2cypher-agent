@@ -72,17 +72,29 @@ interface BranchState {
   evidence?: ExecutionEvidence;
 }
 
-/** Detects whether a 0-row Cypher query accidentally reversed a directed edge defined in GraphSchema. */
-function detectReversedRelationshipHint(cypher: string, schema: GraphSchema): string | undefined {
+/** Detects whether a 0-row Cypher query accidentally reversed a directed edge (`->` or `<-`) defined in GraphSchema. */
+export function detectReversedRelationshipHint(cypher: string, schema: GraphSchema): string | undefined {
   if (!schema.relationshipPatterns.length) return undefined;
-  const patternRegex = /\(\s*[A-Za-z0-9_]*\s*:\s*`?([^`)\s{]+)`?[^)]*\)\s*-\[\s*[A-Za-z0-9_]*\s*:\s*`?([^`\*\]]+)`?[^\]]*\]->\s*\(\s*[A-Za-z0-9_]*\s*:\s*`?([^`)\s{]+)`?/gu;
+  const forwardRegex = /\(\s*[A-Za-z0-9_]*\s*:\s*`?([^`)\s{]+)`?[^)]*\)\s*-\[\s*[A-Za-z0-9_]*\s*:\s*`?([^`\*\]]+)`?[^\]]*\]->\s*\(\s*[A-Za-z0-9_]*\s*:\s*`?([^`)\s{]+)`?/gu;
   let match: RegExpExecArray | null;
-  while ((match = patternRegex.exec(cypher)) !== null) {
-    const [, fromLabel, relType, toLabel] = match;
+  while ((match = forwardRegex.exec(cypher)) !== null) {
+    const [, fromLabel, rawRelType, toLabel] = match;
+    const relType = rawRelType.trim();
     const forwardExists = schema.relationshipPatterns.some(p => p.from === fromLabel && p.type === relType && p.to === toLabel);
     const reverseExists = schema.relationshipPatterns.some(p => p.from === toLabel && p.type === relType && p.to === fromLabel);
     if (!forwardExists && reverseExists) {
       return `查询返回为空，检测到关系方向可能写反：Schema 中合法方向为 (${toLabel})-[:${relType}]->(${fromLabel})，而非 (${fromLabel})-[:${relType}]->(${toLabel})。`;
+    }
+  }
+  const backwardRegex = /\(\s*[A-Za-z0-9_]*\s*:\s*`?([^`)\s{]+)`?[^)]*\)\s*<-\[\s*[A-Za-z0-9_]*\s*:\s*`?([^`\*\]]+)`?[^\]]*\]-\s*\(\s*[A-Za-z0-9_]*\s*:\s*`?([^`)\s{]+)`?/gu;
+  while ((match = backwardRegex.exec(cypher)) !== null) {
+    const [, leftLabel, rawRelType, rightLabel] = match;
+    const relType = rawRelType.trim();
+    // `(leftLabel)<-[:relType]-(rightLabel)` semantically asserts `(rightLabel)-[:relType]->(leftLabel)`
+    const writtenDirectionExists = schema.relationshipPatterns.some(p => p.from === rightLabel && p.type === relType && p.to === leftLabel);
+    const oppositeDirectionExists = schema.relationshipPatterns.some(p => p.from === leftLabel && p.type === relType && p.to === rightLabel);
+    if (!writtenDirectionExists && oppositeDirectionExists) {
+      return `查询返回为空，检测到关系方向可能写反：Schema 中合法方向为 (${leftLabel})-[:${relType}]->(${rightLabel})，而非 (${leftLabel})<-[:${relType}]-(${rightLabel})。`;
     }
   }
   return undefined;

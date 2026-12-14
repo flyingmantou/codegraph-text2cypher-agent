@@ -111,11 +111,17 @@ function compactRows(rows: Record<string, unknown>[], cap: number): Record<strin
 }
 
 export function createModelClient(config: AgentConfig, fetchImpl: typeof fetch = fetch): ModelClient {
-  const provider = config.modelMode === 'glm' ? 'GLM' : 'DeepSeek';
+  const provider = config.modelMode === 'glm' ? 'GLM' : config.modelMode === 'kimi' ? 'Kimi' : 'DeepSeek';
   async function json(system: string, data: unknown, signal: AbortSignal): Promise<ModelValue<unknown>> {
     signal.throwIfAborted();
     if (!config.apiKey) throw failure('MODEL_NOT_CONFIGURED', '服务端未配置模型凭据');
-    const base = new URL(config.apiBaseUrl ?? (config.modelMode === 'glm' ? 'https://open.bigmodel.cn/api/paas/v4' : 'https://api.deepseek.com'));
+    const defaultBaseUrl =
+      config.modelMode === 'glm'
+        ? 'https://open.bigmodel.cn/api/paas/v4'
+        : config.modelMode === 'kimi'
+          ? 'https://api.moonshot.cn/v1'
+          : 'https://api.deepseek.com';
+    const base = new URL(config.apiBaseUrl ?? defaultBaseUrl);
     if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
       throw failure('INVALID_MODEL_URL', '模型地址必须为不含凭据的 HTTPS 地址');
     }
@@ -130,7 +136,7 @@ export function createModelClient(config: AgentConfig, fetchImpl: typeof fetch =
           model: config.modelName,
           temperature: 0,
           max_tokens: config.modelMode === 'glm' ? 4096 : 2400,
-          ...(config.modelMode === 'glm' ? { thinking: { type: 'enabled' }, reasoning_effort: 'low' } : { thinking: { type: 'disabled' } }),
+          ...(config.modelMode === 'glm' ? { thinking: { type: 'enabled' }, reasoning_effort: 'low' } : {}),
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: system },

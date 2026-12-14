@@ -262,8 +262,8 @@ export async function createApplication(
       if (!res.writableEnded) cancelled.abort(new DOMException('Client disconnected', 'AbortError'));
     });
     const requestId = randomUUID();
-    const signal = AbortSignal.any([cancelled.signal, AbortSignal.timeout(config.limits.timeoutMs)]);
-    const context: ToolContext = { sessionId: `http-${requestId}`, limits: config.limits, signal };
+    let requestSignal = AbortSignal.any([cancelled.signal, AbortSignal.timeout(config.limits.timeoutMs)]);
+    const context: ToolContext = { sessionId: `http-${requestId}`, limits: config.limits, signal: requestSignal };
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -339,7 +339,7 @@ export async function createApplication(
           );
           return json(res, 200, { examples: matches.map(x => x.example), matches, mode });
         }
-        return json(res, 200, { examples: (await tools.examples.list(signal)).filter(x => !category || x.category === category), mode });
+        return json(res, 200, { examples: (await tools.examples.list(requestSignal)).filter(x => !category || x.category === category), mode });
       }
 
       if (req.method === 'GET' && /^\/api\/runs\/[^/]+(?:\/report)?$/.test(path)) {
@@ -388,9 +388,11 @@ export async function createApplication(
         active++;
         counted = true;
         if (req.method === 'POST' && path === '/api/query') {
-          return json(res, 200, await run(queryInput(await readJson(req)), signal));
+          return json(res, 200, await run(queryInput(await readJson(req)), requestSignal));
         }
         if (req.method === 'POST' && path === '/api/batch') {
+          const batchBudgetMs = Math.min(config.limits.timeoutMs * MAX_BATCH_QUESTIONS, 2_147_483_647);
+          requestSignal = AbortSignal.any([cancelled.signal, AbortSignal.timeout(batchBudgetMs)]);
           const input = record(await readJson(req));
           const selectedComplexity = complexity(input.complexity);
           if (!Array.isArray(input.questions) || !input.questions.length || input.questions.length > MAX_BATCH_QUESTIONS) {
@@ -399,22 +401,22 @@ export async function createApplication(
           const questions = input.questions.map(question => queryInput({ question, complexity: selectedComplexity }));
           const results = [];
           for (const q of questions) {
-            cancelled.signal.throwIfAborted();
-            results.push(await run(q, AbortSignal.any([cancelled.signal, AbortSignal.timeout(config.limits.timeoutMs)])));
+            requestSignal.throwIfAborted();
+            results.push(await run(q, AbortSignal.any([requestSignal, AbortSignal.timeout(config.limits.timeoutMs)])));
           }
           return json(res, 200, { results });
         }
         if (req.method === 'POST' && path === '/api/examples') {
-          return json(res, 200, await tools.examples.upsert(exampleInput(await readJson(req)), signal));
+          return json(res, 200, await tools.examples.upsert(exampleInput(await readJson(req)), requestSignal));
         }
         if (req.method === 'POST' && path === '/api/examples/verify') {
           record(await readJson(req));
-          return json(res, 200, await tools.examples.verify(signal));
+          return json(res, 200, await tools.examples.verify(requestSignal));
         }
         if (req.method === 'DELETE' && /^\/api\/examples\/[^/]+$/.test(path)) {
           const id = decodeURIComponent(path.split('/')[3]);
           if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new HttpError(400, 'INVALID_EXAMPLE', '示例编号无效');
-          return json(res, 200, { deleted: await tools.examples.delete(id, signal) });
+          return json(res, 200, { deleted: await tools.examples.delete(id, requestSignal) });
         }
       }
 
@@ -451,9 +453,11 @@ export async function createApplication(
         const e =
           error instanceof HttpError
             ? error
-            : signal.aborted
-              ? new HttpError(408, signal.reason?.name === 'TimeoutError' ? 'REQUEST_TIMEOUT' : 'REQUEST_CANCELLED', '请求已超时或被取消')
-              : new HttpError(500, 'INTERNAL_ERROR', '请求失败，请检查服务端环境与数据配置');
+            : cancelled.signal.aborted
+              ? new HttpError(408, 'REQUEST_CANCELLED', '请求已超时或被取消')
+              : requestSignal.aborted
+                ? new HttpError(408, requestSignal.reason?.name === 'TimeoutError' ? 'REQUEST_TIMEOUT' : 'REQUEST_CANCELLED', '请求已超时或被取消')
+                : new HttpError(500, 'INTERNAL_ERROR', '请求失败，请检查服务端环境与数据配置');
         json(res, e.status, { error: { code: e.code, message: e.message }, requestId });
       } else {
         res.end();

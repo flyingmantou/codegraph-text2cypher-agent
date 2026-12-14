@@ -23,14 +23,14 @@ npm test
 npm run check:ownership
 npm run check:integration
 
-# 3. 四模块独立分包与 SHA-256 字节级重组校验
-python3 scripts/release.py --output-dir artifacts/deliveries-v3
+# 3. 四模块独立分包与 SHA-256 字节级重组校验（输出目录须位于仓库外）
+python3 scripts/release.py --output-dir /tmp/release-check
 
-# 4. 启动本地 Web 查询工作台（默认离线 fixture/demo，配置 .env 后直连真实课程 Neo4j + DeepSeek）
+# 4. 启动本地 Web 查询工作台（默认离线 fixture/demo，配置 .env 后直连真实课程 Neo4j + DeepSeek/GLM/Kimi）
 npm start
 ```
 
-## 3. 连接真实课程 Neo4j 与 DeepSeek 模型（冲 A 配置）
+## 3. 连接真实课程 Neo4j 与国产大模型（DeepSeek / GLM / Kimi）
 
 在项目根目录创建 `.env`（已被 `.gitignore` 严格排除，切勿提交密钥）：
 
@@ -42,6 +42,7 @@ NEO4J_PASSWORD=admin123
 NEO4J_DATABASE=neo4j
 GRAPH_VERSION=course-train-ticket-v1
 
+# MODEL_MODE 支持 deepseek、glm 或 kimi
 MODEL_MODE=deepseek
 DEEPSEEK_MODEL=deepseek-chat
 DEEPSEEK_API_KEY=在此填入你的密钥

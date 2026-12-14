@@ -4,7 +4,7 @@
  */
 export const CONTRACT_VERSION = '3.0.0';
 export type GraphMode = 'fixture' | 'neo4j';
-export type ModelMode = 'demo' | 'deepseek' | 'glm';
+export type ModelMode = 'demo' | 'deepseek' | 'glm' | 'kimi';
 export type Category = 'entity' | 'filter' | 'api' | 'downstream' | 'impact' | 'mq' | 'combined';
 export type Complexity = 'simple' | 'medium' | 'hard';
 

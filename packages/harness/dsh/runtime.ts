@@ -39,7 +39,7 @@ interface Task {
   finished?: Promise<void>;
 }
 
-class RequestError extends Error {
+export class RequestError extends Error {
   readonly status: number;
   readonly code: string;
   constructor(status: number, code: string, message = code) {
@@ -47,6 +47,82 @@ class RequestError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+function asPlainRecord(value: unknown, code = 'INVALID_INPUT', message = '请求体须为 JSON 对象'): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new RequestError(400, code, message);
+  }
+  return value as Record<string, unknown>;
+}
+
+function parseSelectedEntities(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  const obj = asPlainRecord(value, 'INVALID_ENTITY', 'selectedEntities 必须是键值对象');
+  const entries = Object.entries(obj);
+  if (entries.length > 10) throw new RequestError(400, 'INVALID_ENTITY', 'selectedEntities 数量超限');
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    if (!k.trim() || typeof v !== 'string' || !v.trim() || v.length > 500) {
+      throw new RequestError(400, 'INVALID_ENTITY', 'selectedEntities 包含无效条目');
+    }
+    out[k.trim()] = v.trim();
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function parseDshQueryRequest(input: Record<string, unknown>): QueryRequest {
+  const question = typeof input.question === 'string' ? input.question.trim() : '';
+  if (!question || question.length > 2000) throw new RequestError(400, 'INVALID_QUESTION');
+  const comp = input.complexity;
+  if (comp !== undefined && (typeof comp !== 'string' || !complexities.has(comp))) {
+    throw new RequestError(400, 'INVALID_COMPLEXITY');
+  }
+  const entityId = input.entityId;
+  if (entityId !== undefined && (typeof entityId !== 'string' || !entityId.trim() || entityId.length > 500)) {
+    throw new RequestError(400, 'INVALID_ENTITY');
+  }
+  const sessionId = input.sessionId;
+  if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200)) {
+    throw new RequestError(400, 'INVALID_INPUT');
+  }
+  const selectedEntities = parseSelectedEntities(input.selectedEntities);
+  return {
+    question,
+    ...(comp !== undefined ? { complexity: comp as Complexity } : {}),
+    ...(entityId !== undefined ? { entityId: (entityId as string).trim() } : {}),
+    ...(selectedEntities ? { selectedEntities } : {}),
+    ...(sessionId !== undefined ? { sessionId: (sessionId as string).trim() } : {}),
+  };
+}
+
+export function parseDshExampleInput(value: unknown): ExampleInput {
+  const o = asPlainRecord(value, 'INVALID_EXAMPLE', '示例请求体须为 JSON 对象');
+  for (const key of ['id', 'question', 'category', 'complexity', 'cypher', 'description']) {
+    if (typeof o[key] !== 'string') throw new RequestError(400, 'INVALID_EXAMPLE', `${key} 必须是字符串`);
+  }
+  if (
+    !/^[a-zA-Z0-9_-]{1,64}$/.test(o.id as string) ||
+    !categories.has(o.category as string) ||
+    !complexities.has(o.complexity as string) ||
+    !(o.question as string).trim() ||
+    (o.question as string).length > 2000 ||
+    !(o.cypher as string).trim() ||
+    (o.cypher as string).length > 20000 ||
+    (o.description as string).length > 4000
+  ) {
+    throw new RequestError(400, 'INVALID_EXAMPLE', '示例字段值不符合约定');
+  }
+  const parameters = asPlainRecord(o.parameters, 'INVALID_EXAMPLE', 'parameters 须为 JSON 对象');
+  return {
+    id: o.id as string,
+    question: o.question as string,
+    category: o.category as Category,
+    complexity: o.complexity as Complexity,
+    cypher: o.cypher as string,
+    parameters,
+    description: o.description as string,
+  };
 }
 
 function send(res: ServerResponse, status: number, value: unknown): void {
@@ -60,7 +136,7 @@ async function body(req: IncomingMessage, maxBytes = 65536): Promise<Record<stri
   }
   const parts: Buffer[] = [];
   let length = 0;
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+  for await (const chunk of req) {
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     length += data.length;
     if (length > maxBytes) throw new RequestError(413, 'BODY_TOO_LARGE', '请求体超出限制');
@@ -72,10 +148,7 @@ async function body(req: IncomingMessage, maxBytes = 65536): Promise<Record<stri
   } catch {
     throw new RequestError(400, 'INVALID_JSON', 'JSON 格式无效');
   }
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new RequestError(400, 'INVALID_INPUT', '请求体须为 JSON 对象');
-  }
-  return input as Record<string, unknown>;
+  return asPlainRecord(input);
 }
 
 function select(task: Task, candidates: readonly GraphNode[], signal: AbortSignal): Promise<string> {
@@ -115,7 +188,9 @@ function view(task: Task) {
 /** Mounts the unified course query service on dsh and exposes full task, batch, example and report routes. */
 export async function apply(ctx: HostContext): Promise<void> {
   const config = readConfig({ ...process.env, MODEL_MODE: process.env.MODEL_MODE ?? 'deepseek' });
-  if (config.agent.modelMode === 'glm') throw new Error('The dsh course runtime supports DeepSeek and demo mode.');
+  if (config.agent.modelMode !== 'deepseek' && config.agent.modelMode !== 'demo') {
+    throw new Error('The dsh course runtime supports DeepSeek and demo mode.');
+  }
   const skill = await loadSkillBundle();
   const tools = await createToolService({
     graph: config.graph,
@@ -167,24 +242,6 @@ export async function apply(ctx: HostContext): Promise<void> {
       return task;
     }
 
-    function parseQueryRequest(input: Record<string, unknown>): QueryRequest {
-      const question = typeof input.question === 'string' ? input.question.trim() : '';
-      if (!question || question.length > 2000) throw new RequestError(400, 'INVALID_QUESTION');
-      const comp = input.complexity;
-      if (comp !== undefined && (typeof comp !== 'string' || !complexities.has(comp))) {
-        throw new RequestError(400, 'INVALID_COMPLEXITY');
-      }
-      const entityId = input.entityId;
-      if (entityId !== undefined && (typeof entityId !== 'string' || !entityId.trim() || entityId.length > 500)) {
-        throw new RequestError(400, 'INVALID_ENTITY');
-      }
-      return {
-        question,
-        ...(comp !== undefined ? { complexity: comp as Complexity } : {}),
-        ...(entityId !== undefined ? { entityId: (entityId as string).trim() } : {}),
-      };
-    }
-
     async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
       try {
         const url = new URL(req.url ?? '/', 'http://localhost');
@@ -228,7 +285,7 @@ export async function apply(ctx: HostContext): Promise<void> {
 
         if (req.method === 'POST' && subPath === '/query') {
           const input = await body(req, 8192);
-          return send(res, 202, view(start(parseQueryRequest(input))));
+          return send(res, 202, view(start(parseDshQueryRequest(input))));
         }
 
         if (req.method === 'POST' && subPath === '/query/sync') {
@@ -236,7 +293,7 @@ export async function apply(ctx: HostContext): Promise<void> {
           active++;
           try {
             const input = await body(req, 8192);
-            const result = remember(await agent.run(parseQueryRequest(input), AbortSignal.timeout(config.limits.timeoutMs)));
+            const result = remember(await agent.run(parseDshQueryRequest(input), AbortSignal.timeout(config.limits.timeoutMs)));
             return send(res, 200, result);
           } finally {
             active--;
@@ -257,7 +314,7 @@ export async function apply(ctx: HostContext): Promise<void> {
             }
             const results: QueryResponse[] = [];
             for (const q of input.questions) {
-              const reqItem = parseQueryRequest({ question: q, complexity: comp });
+              const reqItem = parseDshQueryRequest({ question: q, complexity: comp });
               results.push(remember(await agent.run(reqItem, AbortSignal.timeout(config.limits.timeoutMs))));
             }
             return send(res, 200, { results });
@@ -286,8 +343,8 @@ export async function apply(ctx: HostContext): Promise<void> {
         }
 
         if (req.method === 'POST' && subPath === '/examples') {
-          const input = await body(req);
-          const saved = await tools.examples.upsert(input as unknown as ExampleInput, AbortSignal.timeout(config.limits.timeoutMs));
+          const input = parseDshExampleInput(await body(req));
+          const saved = await tools.examples.upsert(input, AbortSignal.timeout(config.limits.timeoutMs));
           return send(res, 200, saved);
         }
 

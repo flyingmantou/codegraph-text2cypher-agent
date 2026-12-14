@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readConfig } from '../src/config.ts';
 import { validatePlan } from '../src/planner.ts';
-import { createHarness } from '../src/runner.ts';
-import { createQueryModel } from '../src/model.ts';
-import type { AgentConfig, GraphNode, GraphSchema, Limits, SkillBundle, ToolService } from '../../../contracts/index.ts';
+import { resolvePlannedEntities } from '../src/entity-resolver.ts';
+import { createHarness, detectReversedRelationshipHint } from '../src/runner.ts';
+import { createModelClient, createQueryModel } from '../src/model.ts';
+import { createApplication } from '../src/http.ts';
+import { invoke } from './http-harness.ts';
+import { parseDshExampleInput, parseDshQueryRequest, RequestError } from '../dsh/runtime.ts';
+import type { AgentConfig, GraphNode, GraphSchema, Limits, QueryResponse, SkillBundle, ToolService } from '../../../contracts/index.ts';
 
 const courseSchema: GraphSchema = {
   version: 'neo4j-schema-9a5336a81216',
@@ -31,7 +36,6 @@ const courseSchema: GraphSchema = {
   ],
 };
 
-const limits: Limits = { maxRows: 100, maxDepth: 5, timeoutMs: 5000, maxRepairs: 2, maxModelCalls: 8, maxToolCalls: 40 };
 const skill: SkillBundle = {
   id: 'codegraph-text2cypher',
   version: '3.0.0',
@@ -58,6 +62,7 @@ test('planner splits comma-joined multi-entities and permits 2-branch MQ service
 });
 
 test('Harness v3 solves S1 41-row lossless summary, logical queue groups, unmatched soft-fallback and H7 empty REST branch', async () => {
+  const limits: Limits = { maxRows: 100, maxDepth: 5, timeoutMs: 5000, maxRepairs: 2, maxModelCalls: 10, maxToolCalls: 40 };
   const queueNodes: GraphNode[] = [
     { id: '4:q:1', label: '消息队列', name: 'food_delivery', properties: { 队列名称: 'food_delivery', 所属服务名: 'ts-food-service' } },
     { id: '4:q:2', label: '消息队列', name: 'food_delivery', properties: { 队列名称: 'food_delivery', 所属服务名: 'ts-delivery-service' } },
@@ -71,14 +76,13 @@ test('Harness v3 solves S1 41-row lossless summary, logical queue groups, unmatc
       if (name === 'get_schema') return { ok: true, data: courseSchema } as any;
       if (name === 'resolve_entities') {
         if (args.term === 'food_delivery') return { ok: true, data: queueNodes } as any;
-        return { ok: true, data: [] } as any; // Simulate unmatched pre-lookup to test soft-fallback!
+        return { ok: true, data: [] } as any;
       }
       if (name === 'search_examples') return { ok: true, data: [] } as any;
       if (name === 'validate_query') return { ok: true, data: { valid: true, errors: [], warnings: [], ticket: 't-' + (++evidenceCounter) } } as any;
       if (name === 'execute_query') {
         const id = 'ev-' + evidenceCounter;
         if (args.ticket === 't-1') {
-          // 41 microservices (S1)
           const rows = Array.from({ length: 41 }, (_, i) => ({ serviceName: `ts-service-${String(i + 1).padStart(2, '0')}` }));
           return { ok: true, data: { executionId: id, result: { columns: ['serviceName'], rows, graph: { nodes: [], edges: [] }, truncated: false, durationMs: 10 } } } as any;
         }
@@ -86,10 +90,8 @@ test('Harness v3 solves S1 41-row lossless summary, logical queue groups, unmatc
           return { ok: true, data: { executionId: id, result: { columns: ['answer'], rows: [{ answer: 'delivery.mq.RabbitReceive.process' }], graph: { nodes: [], edges: [] }, truncated: false, durationMs: 8 } } } as any;
         }
         if (args.ticket === 't-3') {
-          // H7 REST branch -> 0 rows
           return { ok: true, data: { executionId: id, result: { columns: ['answer'], rows: [], graph: { nodes: [], edges: [] }, truncated: false, durationMs: 5 } } } as any;
         }
-        // H7 MQ branch -> 1 row
         return { ok: true, data: { executionId: id, result: { columns: ['answer'], rows: [{ answer: 'ts-delivery-service' }], graph: { nodes: [], edges: [] }, truncated: false, durationMs: 6 } } } as any;
       }
       if (name === 'merge_results') {
@@ -141,19 +143,16 @@ test('Harness v3 solves S1 41-row lossless summary, logical queue groups, unmatc
   const config: AgentConfig = { graphMode: 'neo4j', modelMode: 'deepseek', modelName: 'deepseek-chat', answerFromEvidence: true };
   const harness = await createHarness({ tools, skill, config, limits, model });
 
-  // 1. S1: All 41 microservices reach summarize without 30-row truncation
   const s1 = await harness.run({ question: '列出图谱中登记的全部微服务名称。' });
   assert.equal(s1.status, 'success');
   assert.equal(observedSummarizePayload.isSampled, false);
   assert.equal(JSON.parse(observedSummarizePayload.observation).rows.length, 41);
   assert.equal(s1.summary, '共 41 条记录');
 
-  // 2. M4: Logical queue group (2 `food_delivery` nodes) resolves without blocking on clarification
   const m4 = await harness.run({ question: 'food_delivery 队列有哪些直接消费方法？' });
   assert.equal(m4.status, 'success');
   assert.equal(m4.resolvedEntities?.[0]?.resolution, 'logical_group');
 
-  // 3. H7: Unmatched entity soft-fallbacks to Cypher AND preserves both empty REST branch and non-empty MQ branch
   const h7 = await harness.run({ question: 'ts-notification-service 的 REST 与 MQ 外部服务依赖' });
   assert.equal(h7.status, 'success');
   assert.equal(h7.resolvedEntities?.[0]?.resolution, 'unmatched_fallback');
@@ -162,4 +161,270 @@ test('Harness v3 solves S1 41-row lossless summary, logical queue groups, unmatc
   assert.equal(h7.branchOutcomes?.[0]?.status, 'empty');
   assert.equal(h7.branchOutcomes?.[1]?.group, 'MQ');
   assert.equal(h7.branchOutcomes?.[1]?.status, 'ok');
+});
+
+test('Neo4j default MAX_MODEL_CALLS=10 completes 2-branch + 2+1 repairs + summarize without MODEL_BUDGET_EXCEEDED, and supports Kimi payload', async () => {
+  const neoCfg = readConfig({
+    GRAPH_MODE: 'neo4j',
+    NEO4J_URI: 'bolt://127.0.0.1:7687',
+    NEO4J_USER: 'neo4j',
+    NEO4J_PASSWORD: 'placeholder_password',
+    MODEL_MODE: 'kimi',
+    KIMI_API_KEY: 'KIMI_TEST_TOKEN',
+  });
+  assert.equal(neoCfg.limits.maxModelCalls, 10);
+  assert.equal(neoCfg.agent.modelMode, 'kimi');
+  assert.equal(neoCfg.agent.apiBaseUrl, 'https://api.moonshot.cn/v1');
+
+  // Ensure Kimi/DeepSeek requests omit non-standard `thinking` field while GLM includes it
+  const sentBodies: Record<string, unknown>[] = [];
+  const fakeFetch: typeof fetch = async (_url, init) => {
+    sentBodies.push(JSON.parse(String(init?.body)));
+    return Response.json({
+      choices: [{ finish_reason: 'stop', message: { content: '{"category":"filter","entityTerm":"","branches":[{"id":"b1","category":"filter","purpose":"list"}]}' } }],
+      usage: { prompt_tokens: 12, completion_tokens: 8 },
+    });
+  };
+  await createModelClient(neoCfg.agent, fakeFetch).plan('列出全部微服务', courseSchema, skill, AbortSignal.timeout(3000));
+  assert.equal('thinking' in sentBodies[0], false);
+  await createModelClient({ ...neoCfg.agent, modelMode: 'glm', modelName: 'glm-5.3' }, fakeFetch).plan('列出全部微服务', courseSchema, skill, AbortSignal.timeout(3000));
+  assert.equal('thinking' in sentBodies[1], true);
+
+  // Simulate 2 branches where branch-1 needs 2 validation repairs (3 gens) and branch-2 needs 1 repair (2 gens):
+  // Total model calls = 1 (plan) + 3 (branch-1) + 2 (branch-2) + 1 (summarize) = 7 (> old limit 6, <= new limit 10).
+  const branchAttempts: Record<string, number> = {};
+  let ticketSeq = 0;
+  const tools: ToolService = {
+    definitions: [],
+    fixtureTemplates: {} as ToolService['fixtureTemplates'],
+    examples: { list: async () => [], search: async () => [], upsert: async x => ({ ...x, verification: { status: 'unverified' } }), delete: async () => false, verify: async () => ({ total: 0, verified: 0, failed: 0, graphVersion: courseSchema.version, source: 'neo4j', results: [] }) },
+    async call(name, args: any) {
+      if (name === 'get_schema') return { ok: true, data: courseSchema } as any;
+      if (name === 'resolve_entities') return { ok: true, data: [] } as any;
+      if (name === 'search_examples') return { ok: true, data: [] } as any;
+      if (name === 'validate_query') {
+        const bid = args.query.branchId as string;
+        branchAttempts[bid] = (branchAttempts[bid] ?? 0) + 1;
+        const requiredAttempts = bid === 'rest' ? 3 : 2;
+        if (branchAttempts[bid] < requiredAttempts) {
+          return { ok: true, data: { valid: false, errors: [{ code: 'UNKNOWN_SCHEMA', message: '标签或方向错误' }], warnings: [] } } as any;
+        }
+        return { ok: true, data: { valid: true, errors: [], warnings: [], ticket: `tk-${++ticketSeq}` } } as any;
+      }
+      if (name === 'execute_query') {
+        return {
+          ok: true,
+          data: {
+            executionId: `ev-${args.ticket}`,
+            result: { columns: ['answer'], rows: [{ answer: `svc-${args.ticket}` }], graph: { nodes: [], edges: [] }, truncated: false, durationMs: 4 },
+          },
+        } as any;
+      }
+      if (name === 'merge_results') {
+        return {
+          ok: true,
+          data: {
+            executionId: 'ev-merged-2b',
+            result: { columns: ['_group', 'answer'], rows: [{ _group: 'REST', answer: 'svc-tk-1' }, { _group: 'MQ', answer: 'svc-tk-2' }], graph: { nodes: [], edges: [] }, truncated: false, durationMs: 5 },
+          },
+        } as any;
+      }
+      if (name === 'export_report') return { ok: true, data: { markdown: '# OK' } } as any;
+      throw new Error('unexpected tool: ' + name);
+    },
+    async close() {},
+  };
+
+  const usage = { promptTokens: 15, completionTokens: 10, complete: true };
+  const model = createQueryModel(async (_sys, data: any) => {
+    if (data.schemaSource) {
+      return {
+        value: {
+          category: 'combined',
+          entityTerm: 'ts-preserve-service',
+          entities: [{ mention: 'ts-preserve-service', expectedLabel: '微服务' }],
+          branches: [
+            { id: 'rest', category: 'downstream', group: 'REST', purpose: 'REST 依赖' },
+            { id: 'mq', category: 'mq', group: 'MQ', purpose: 'MQ 依赖' },
+          ],
+        },
+        usage,
+      };
+    }
+    if (data.branch) {
+      return { value: { cypher: 'MATCH (s:微服务) RETURN s.服务名称 AS answer LIMIT $limit', parameters: { limit: 100 } }, usage };
+    }
+    return { value: { answer: 'REST 下游：svc-tk-1；MQ 消费下游：svc-tk-2', evidenceIds: [data.evidenceIds[0]] }, usage };
+  }, true);
+
+  const harness = await createHarness({ tools, skill, config: neoCfg.agent, limits: neoCfg.limits, model });
+  const res = await harness.run({ question: 'ts-preserve-service 的 REST 与 MQ 跨服务依赖' });
+  assert.equal(res.status, 'success');
+  assert.equal(res.error, undefined);
+  assert.equal(res.usage.modelCalls, 7);
+  assert.ok(res.summary.includes('svc-tk-1') && res.summary.includes('svc-tk-2'));
+});
+
+test('chosenId does not lock global lockedEntityId on multi-entity or 微服务 queries, and detectReversedRelationshipHint catches <-[:rel]-', async () => {
+  const svcA: GraphNode = { id: '4:svc:food', label: '微服务', name: 'ts-food-service', properties: { 服务名称: 'ts-food-service' } };
+  const svcB: GraphNode = { id: '4:svc:pres', label: '微服务', name: 'ts-preserve-service', properties: { 服务名称: 'ts-preserve-service' } };
+  const methodA: GraphNode = { id: '4:m:1', label: '方法', name: 'order.service.OrderServiceImpl.payOrder', properties: { 全限定名: 'order.service.OrderServiceImpl.payOrder' } };
+  const methodB: GraphNode = { id: '4:m:2', label: '方法', name: 'other.service.OrderOtherServiceImpl.payOrder', properties: { 全限定名: 'other.service.OrderOtherServiceImpl.payOrder' } };
+
+  const dummyResponse = () => ({ status: 'failed', summary: '', candidates: [], warnings: [] } as unknown as QueryResponse);
+
+  // 1. Single `微服务` chosenId on Neo4j must NOT set lockedEntityId (since MQ/API queries filter via `serviceContexts`)
+  const singleServiceGate = await resolvePlannedEntities({
+    plan: {
+      category: 'combined',
+      entityTerm: 'ts-food-service',
+      entities: [{ mention: 'ts-food-service', expectedLabel: '微服务' }],
+      branches: [{ id: 'b1', category: 'mq', purpose: 'mq' }],
+    },
+    request: { question: 'ts-food-service 依赖', entityId: svcA.id, selectedEntities: { 'ts-food-service': svcA.id } },
+    schema: courseSchema,
+    modelMode: 'deepseek',
+    response: dummyResponse(),
+    signal: AbortSignal.timeout(2000),
+    callbacks: { resolveTool: async () => [svcA, svcB] },
+  });
+  assert.equal(singleServiceGate.stopped, false);
+  assert.equal(singleServiceGate.primaryEntity?.id, svcA.id);
+  assert.equal(singleServiceGate.lockedEntityId, undefined);
+
+  // 2. Multi-entity (`planned.length === 2`) chosenId on `方法` must NOT lock global single lockedEntityId
+  const multiEntityGate = await resolvePlannedEntities({
+    plan: {
+      category: 'impact',
+      entityTerm: 'payOrder',
+      entities: [{ mention: 'payOrderA', expectedLabel: '方法' }, { mention: 'payOrderB', expectedLabel: '方法' }],
+      branches: [{ id: 'b1', category: 'impact', purpose: 'compare' }],
+    },
+    request: {
+      question: '比较两个 payOrder',
+      entityId: methodA.id,
+      selectedEntities: { payOrderA: methodA.id, payOrderB: methodB.id },
+    },
+    schema: courseSchema,
+    modelMode: 'deepseek',
+    response: dummyResponse(),
+    signal: AbortSignal.timeout(2000),
+    callbacks: { resolveTool: async () => [methodA, methodB] },
+  });
+  assert.equal(multiEntityGate.stopped, false);
+  assert.equal(multiEntityGate.resolved.length, 2);
+  assert.equal(multiEntityGate.lockedEntityId, undefined);
+
+  // 3. Single `方法` chosenId on Neo4j DOES lock lockedEntityId
+  const singleMethodGate = await resolvePlannedEntities({
+    plan: {
+      category: 'entity',
+      entityTerm: 'payOrder',
+      entities: [{ mention: 'payOrder', expectedLabel: '方法' }],
+      branches: [{ id: 'b1', category: 'entity', purpose: 'class' }],
+    },
+    request: { question: 'payOrder 所属类', entityId: methodA.id, selectedEntities: { payOrder: methodA.id } },
+    schema: courseSchema,
+    modelMode: 'deepseek',
+    response: dummyResponse(),
+    signal: AbortSignal.timeout(2000),
+    callbacks: { resolveTool: async () => [methodA, methodB] },
+  });
+  assert.equal(singleMethodGate.lockedEntityId, methodA.id);
+
+  // 4. Reverse arrow `<-[:归属于]-` detection
+  const backwardReversed = detectReversedRelationshipHint('MATCH (m:方法)<-[:归属于]-(c:类) RETURN c LIMIT 10', courseSchema);
+  assert.ok(backwardReversed?.includes('(方法)-[:归属于]->(类)'), backwardReversed);
+  const backwardValid = detectReversedRelationshipHint('MATCH (c:类)<-[:归属于]-(m:方法) RETURN c LIMIT 10', courseSchema);
+  assert.equal(backwardValid, undefined);
+});
+
+test('dsh runtime preserves selectedEntities, validates ExampleInput, and /api/batch does not misreport outer 408 past single timeoutMs', async () => {
+  // 1. dsh parseDshQueryRequest preserves selectedEntities and rejects malformed entries
+  const parsed = parseDshQueryRequest({
+    question: ' 比较两个同名方法 ',
+    complexity: 'hard',
+    entityId: '4:m:1',
+    selectedEntities: { m1: '4:m:1', m2: '4:m:2' },
+  });
+  assert.deepEqual(parsed, {
+    question: '比较两个同名方法',
+    complexity: 'hard',
+    entityId: '4:m:1',
+    selectedEntities: { m1: '4:m:1', m2: '4:m:2' },
+  });
+  assert.throws(() => parseDshQueryRequest({ question: 'q', selectedEntities: ['bad'] }), (err: unknown) => err instanceof RequestError && err.code === 'INVALID_ENTITY');
+  assert.throws(() => parseDshExampleInput({ id: 'bad id spaces', question: 'q', category: 'mq', complexity: 'simple', cypher: 'MATCH (n) RETURN n LIMIT 1', parameters: {}, description: '' }), (err: unknown) => err instanceof RequestError && err.code === 'INVALID_EXAMPLE');
+  const validEx = parseDshExampleInput({
+    id: 'valid-ex-1',
+    question: '列出微服务',
+    category: 'filter',
+    complexity: 'simple',
+    cypher: 'MATCH (s:微服务) RETURN s.服务名称 LIMIT $limit',
+    parameters: { limit: 10 },
+    description: 'ok',
+  });
+  assert.equal(validEx.id, 'valid-ex-1');
+
+  // 2. /api/batch exceeding 1 * timeoutMs across multiple fast items succeeds with 200 (and internal errors stay 500, not 408)
+  const cfg = readConfig({ TIMEOUT_MS: '100' });
+  let callIdx = 0;
+  const app = await createApplication(cfg, {
+    skill,
+    tools: {
+      definitions: [],
+      fixtureTemplates: {} as ToolService['fixtureTemplates'],
+      examples: { list: async () => [], search: async () => [], upsert: async x => ({ ...x, verification: { status: 'unverified' } }), delete: async () => false, verify: async () => ({ total: 0, verified: 0, failed: 0, graphVersion: 'v', source: 'fixture', results: [] }) },
+      call: async () => ({ ok: true, data: courseSchema } as any),
+      close: async () => {},
+    },
+    agent: {
+      run: async req => {
+        callIdx++;
+        await new Promise(r => setTimeout(r, 45));
+        if (req.question === 'boom') throw new Error('UNEXPECTED_AGENT_CRASH');
+        return {
+          id: `r-${callIdx}`,
+          question: req.question,
+          status: 'success',
+          summary: 'ok',
+          createdAt: new Date().toISOString(),
+          source: { graph: 'fixture', model: 'demo', graphVersion: 'v', modelName: 'demo' },
+          queries: [],
+          result: { columns: [], rows: [], graph: { nodes: [], edges: [] }, truncated: false, durationMs: 45 },
+          trace: [],
+          usage: { modelCalls: 0, promptTokens: 0, completionTokens: 0, estimatedCostCny: 0 },
+          examplesUsed: [],
+          candidates: [],
+          warnings: [],
+        };
+      },
+      listExamples: async () => [],
+      searchExamples: async () => [],
+      upsertExample: async x => ({ ...x, verification: { status: 'unverified' } }),
+      deleteExample: async () => false,
+      verifyExamples: async () => ({ total: 0, verified: 0, failed: 0, graphVersion: 'v', source: 'fixture', results: [] }),
+    },
+  });
+  try {
+    // 3 items * 45ms = ~135ms > single TIMEOUT_MS (100ms), yet each item < 100ms -> must return 200 OK
+    const okBatch = await invoke(app.server, '/api/batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ questions: ['q1', 'q2', 'q3'], complexity: 'simple' }),
+    });
+    assert.equal(okBatch.status, 200);
+    assert.equal((await okBatch.json()).results.length, 3);
+
+    // 3 items where 3rd crashes at ~135ms > single TIMEOUT_MS (100ms) -> must report 500 INTERNAL_ERROR, NOT 408 REQUEST_TIMEOUT
+    const crashBatch = await invoke(app.server, '/api/batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ questions: ['q1', 'q2', 'boom'], complexity: 'simple' }),
+    });
+    assert.equal(crashBatch.status, 500);
+    assert.equal((await crashBatch.json()).error.code, 'INTERNAL_ERROR');
+  } finally {
+    await app.close();
+  }
 });
