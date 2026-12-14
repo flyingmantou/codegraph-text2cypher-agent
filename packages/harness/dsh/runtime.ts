@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Complexity, GraphNode, QueryRequest, QueryResponse } from '../../../contracts/index.ts';
+import { CONTRACT_VERSION, type Category, type Complexity, type ExampleInput, type GraphNode, type QueryRequest, type QueryResponse } from '../../../contracts/index.ts';
 import { loadSkillBundle } from '../../skills/src/index.ts';
 import { createToolService } from '../../tools/src/index.ts';
 import { readConfig } from '../src/config.ts';
+import { MAX_BATCH_QUESTIONS, reportFor } from '../src/http.ts';
 import { createHarness } from '../src/runner.ts';
 import { createNativeModel, type NativeLlm } from './native-model.ts';
 
@@ -13,13 +14,18 @@ export const inject = ['llm', 'webServer'];
 const apiPath = '/api/codegraph';
 const runtime = 'dsh-codegraph';
 const complexities = new Set(['simple', 'medium', 'hard']);
+const categories = new Set(['entity', 'filter', 'api', 'downstream', 'impact', 'mq', 'combined']);
 
 interface HostContext {
   llm: NativeLlm;
-  webServer: { register(route: {
-    kind: 'prefix'; path: string; auth: 'required';
-    handler(req: IncomingMessage, res: ServerResponse): Promise<void>;
-  }): () => void };
+  webServer: {
+    register(route: {
+      kind: 'prefix';
+      path: string;
+      auth: 'required';
+      handler(req: IncomingMessage, res: ServerResponse): Promise<void>;
+    }): () => void;
+  };
   effect(register: () => () => void, name: string): void;
   on(event: 'dispose', callback: () => Promise<void>): void;
 }
@@ -36,8 +42,8 @@ interface Task {
 class RequestError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string) {
-    super(code);
+  constructor(status: number, code: string, message = code) {
+    super(message);
     this.status = status;
     this.code = code;
   }
@@ -48,22 +54,27 @@ function send(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value));
 }
 
-async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function body(req: IncomingMessage, maxBytes = 65536): Promise<Record<string, unknown>> {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
-    throw new RequestError(415, 'JSON_REQUIRED');
+    throw new RequestError(415, 'JSON_REQUIRED', '请使用 application/json');
   }
   const parts: Buffer[] = [];
   let length = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     length += data.length;
-    if (length > 8192) throw new RequestError(413, 'BODY_TOO_LARGE');
+    if (length > maxBytes) throw new RequestError(413, 'BODY_TOO_LARGE', '请求体超出限制');
     parts.push(data);
   }
   let input: unknown;
-  try { input = JSON.parse(Buffer.concat(parts).toString('utf8')); }
-  catch { throw new RequestError(400, 'INVALID_JSON'); }
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new RequestError(400, 'INVALID_INPUT');
+  try {
+    input = JSON.parse(Buffer.concat(parts).toString('utf8'));
+  } catch {
+    throw new RequestError(400, 'INVALID_JSON', 'JSON 格式无效');
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new RequestError(400, 'INVALID_INPUT', '请求体须为 JSON 对象');
+  }
   return input as Record<string, unknown>;
 }
 
@@ -96,22 +107,34 @@ function view(task: Task) {
     phase: task.phase,
     trace: result?.trace ?? [],
     candidates: task.phase === 'waiting' ? result?.candidates ?? [] : [],
+    ambiguousMention: task.phase === 'waiting' ? result?.ambiguousMention : undefined,
     result: task.phase === 'done' || task.phase === 'cancelled' ? result ?? null : null,
   };
 }
 
-/** Mounts the course query service on dsh and exposes its task lifecycle over HTTP. */
+/** Mounts the unified course query service on dsh and exposes full task, batch, example and report routes. */
 export async function apply(ctx: HostContext): Promise<void> {
   const config = readConfig({ ...process.env, MODEL_MODE: process.env.MODEL_MODE ?? 'deepseek' });
   if (config.agent.modelMode === 'glm') throw new Error('The dsh course runtime supports DeepSeek and demo mode.');
   const skill = await loadSkillBundle();
   const tools = await createToolService({
-    graph: config.graph, dataDir: config.dataDir, limits: config.limits,
-    seedPath: skill.seedPath, semanticLexiconPath: skill.semanticLexiconPath,
+    graph: config.graph,
+    dataDir: config.dataDir,
+    limits: config.limits,
+    seedPath: skill.seedPath,
+    courseSeedPath: skill.courseSeedPath,
+    semanticLexiconPath: skill.semanticLexiconPath,
   });
   const tasks = new Map<string, Task>();
+  const runs = new Map<string, QueryResponse>();
   let active = 0;
   let closing = false;
+
+  const remember = (res: QueryResponse) => {
+    runs.set(res.id, res);
+    while (runs.size > 150) runs.delete(runs.keys().next().value!);
+    return res;
+  };
 
   try {
     if (config.graph.mode === 'fixture') await tools.examples.verify();
@@ -119,7 +142,7 @@ export async function apply(ctx: HostContext): Promise<void> {
     const agent = await createHarness({ tools, skill, config: config.agent, limits: config.limits, model, runtime });
 
     function start(request: QueryRequest): Task {
-      if (closing || active >= 2) throw new RequestError(429, 'BUSY');
+      if (closing || active >= 2) throw new RequestError(429, 'BUSY', '当前并发查询已满，请稍后重试');
       while (tasks.size >= 100) {
         const finished = Array.from(tasks.values()).find(task => task.phase === 'done' || task.phase === 'cancelled');
         if (!finished) throw new RequestError(429, 'BUSY');
@@ -128,17 +151,38 @@ export async function apply(ctx: HostContext): Promise<void> {
       const task: Task = { id: randomUUID(), phase: 'running', abort: new AbortController() };
       tasks.set(task.id, task);
       active++;
-      task.finished = agent.runSession(request, task.abort.signal, {
-        id: task.id,
-        progress: response => { task.snapshot = response; },
-        select: (candidates, signal) => select(task, candidates, signal),
-      }).then(result => { task.snapshot = result; }).finally(() => {
-        task.phase = task.abort.signal.aborted ? 'cancelled' : 'done';
-        task.selection = undefined;
-        active--;
-      });
+      task.finished = agent
+        .runSession(request, task.abort.signal, {
+          id: task.id,
+          progress: response => { task.snapshot = response; },
+          select: (candidates, signal) => select(task, candidates, signal),
+        })
+        .then(result => { task.snapshot = remember(result); })
+        .finally(() => {
+          task.phase = task.abort.signal.aborted ? 'cancelled' : 'done';
+          task.selection = undefined;
+          active--;
+        });
       void task.finished.catch(() => { task.snapshot = undefined; });
       return task;
+    }
+
+    function parseQueryRequest(input: Record<string, unknown>): QueryRequest {
+      const question = typeof input.question === 'string' ? input.question.trim() : '';
+      if (!question || question.length > 2000) throw new RequestError(400, 'INVALID_QUESTION');
+      const comp = input.complexity;
+      if (comp !== undefined && (typeof comp !== 'string' || !complexities.has(comp))) {
+        throw new RequestError(400, 'INVALID_COMPLEXITY');
+      }
+      const entityId = input.entityId;
+      if (entityId !== undefined && (typeof entityId !== 'string' || !entityId.trim() || entityId.length > 500)) {
+        throw new RequestError(400, 'INVALID_ENTITY');
+      }
+      return {
+        question,
+        ...(comp !== undefined ? { complexity: comp as Complexity } : {}),
+        ...(entityId !== undefined ? { entityId: (entityId as string).trim() } : {}),
+      };
     }
 
     async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -146,26 +190,133 @@ export async function apply(ctx: HostContext): Promise<void> {
         const url = new URL(req.url ?? '/', 'http://localhost');
         const origin = req.headers.origin;
         if (origin && origin !== 'http://' + req.headers.host) throw new RequestError(403, 'ORIGIN_REJECTED');
-        if (req.method === 'GET' && url.pathname === apiPath + '/health') {
+        const subPath = url.pathname.slice(apiPath.length);
+
+        if (req.method === 'GET' && subPath === '/health') {
           const schema = await tools.call('get_schema', {}, {
-            sessionId: randomUUID(), limits: config.limits, signal: AbortSignal.timeout(config.limits.timeoutMs),
+            sessionId: randomUUID(),
+            limits: config.limits,
+            signal: AbortSignal.timeout(config.limits.timeoutMs),
           });
           return send(res, schema.ok ? 200 : 503, {
-            ready: schema.ok, runtime, graphMode: config.graph.mode, modelMode: config.agent.modelMode,
-            modelName: config.agent.modelName, skillVersion: skill.version,
+            contractVersion: CONTRACT_VERSION,
+            status: schema.ok ? 'ok' : 'unavailable',
+            ready: schema.ok,
+            runtime,
+            graphMode: config.graph.mode,
+            graphVersion: schema.ok ? (schema.data as { version: string }).version : null,
+            modelMode: config.agent.modelMode,
+            modelName: config.agent.modelName,
+            skillVersion: skill.version,
+            toolNames: tools.definitions.map(t => t.name),
+            retrievalMode: 'domain-semantic-hybrid',
+            maxBatchQuestions: MAX_BATCH_QUESTIONS,
+            limits: config.limits,
             ...(schema.ok ? { schema: schema.data } : { error: { code: schema.error?.code ?? 'GRAPH_UNAVAILABLE' } }),
           });
         }
-        if (req.method === 'POST' && url.pathname === apiPath + '/query') {
-          const input = await body(req);
-          const question = typeof input.question === 'string' ? input.question.trim() : '';
-          if (!question || question.length > 2000) throw new RequestError(400, 'INVALID_QUESTION');
-          const complexity = input.complexity;
-          if (complexity !== undefined && (typeof complexity !== 'string' || !complexities.has(complexity))) throw new RequestError(400, 'INVALID_COMPLEXITY');
-          return send(res, 202, view(start({ question, complexity: complexity as Complexity | undefined })));
+
+        if (req.method === 'GET' && subPath === '/schema') {
+          const schema = await tools.call('get_schema', {}, {
+            sessionId: randomUUID(),
+            limits: config.limits,
+            signal: AbortSignal.timeout(config.limits.timeoutMs),
+          });
+          if (!schema.ok) throw new RequestError(503, schema.error?.code ?? 'GRAPH_UNAVAILABLE');
+          return send(res, 200, schema.data);
         }
 
-        const match = url.pathname.slice(apiPath.length).match(/^\/query\/([0-9a-f-]{36})(?:\/(confirm|cancel))?$/);
+        if (req.method === 'POST' && subPath === '/query') {
+          const input = await body(req, 8192);
+          return send(res, 202, view(start(parseQueryRequest(input))));
+        }
+
+        if (req.method === 'POST' && subPath === '/query/sync') {
+          if (closing || active >= 2) throw new RequestError(429, 'BUSY');
+          active++;
+          try {
+            const input = await body(req, 8192);
+            const result = remember(await agent.run(parseQueryRequest(input), AbortSignal.timeout(config.limits.timeoutMs)));
+            return send(res, 200, result);
+          } finally {
+            active--;
+          }
+        }
+
+        if (req.method === 'POST' && subPath === '/batch') {
+          if (closing || active >= 2) throw new RequestError(429, 'BUSY');
+          active++;
+          try {
+            const input = await body(req, 65536);
+            const comp = input.complexity;
+            if (comp !== undefined && (typeof comp !== 'string' || !complexities.has(comp))) {
+              throw new RequestError(400, 'INVALID_COMPLEXITY');
+            }
+            if (!Array.isArray(input.questions) || !input.questions.length || input.questions.length > MAX_BATCH_QUESTIONS) {
+              throw new RequestError(400, 'INVALID_BATCH');
+            }
+            const results: QueryResponse[] = [];
+            for (const q of input.questions) {
+              const reqItem = parseQueryRequest({ question: q, complexity: comp });
+              results.push(remember(await agent.run(reqItem, AbortSignal.timeout(config.limits.timeoutMs))));
+            }
+            return send(res, 200, { results });
+          } finally {
+            active--;
+          }
+        }
+
+        if (req.method === 'GET' && subPath === '/examples') {
+          const q = url.searchParams.get('q') ?? '';
+          const category = url.searchParams.get('category') ?? '';
+          const mode = url.searchParams.get('mode') ?? 'hybrid';
+          if (category && !categories.has(category)) throw new RequestError(400, 'INVALID_CATEGORY');
+          if (!['hybrid', 'semantic', 'lexical'].includes(mode)) throw new RequestError(400, 'INVALID_SEARCH_MODE');
+          if (q) {
+            const reply = await tools.call<{ example: unknown; score: number }[]>(
+              'search_examples',
+              { question: q, ...(category ? { category } : {}), mode, verifiedOnly: false },
+              { sessionId: randomUUID(), limits: config.limits, signal: AbortSignal.timeout(config.limits.timeoutMs) },
+            );
+            if (!reply.ok) throw new RequestError(503, 'TOOL_UNAVAILABLE');
+            return send(res, 200, { examples: reply.data!.map(x => x.example), matches: reply.data, mode });
+          }
+          const list = await tools.examples.list(AbortSignal.timeout(config.limits.timeoutMs));
+          return send(res, 200, { examples: list.filter(x => !category || x.category === category), mode });
+        }
+
+        if (req.method === 'POST' && subPath === '/examples') {
+          const input = await body(req);
+          const saved = await tools.examples.upsert(input as unknown as ExampleInput, AbortSignal.timeout(config.limits.timeoutMs));
+          return send(res, 200, saved);
+        }
+
+        if (req.method === 'POST' && subPath === '/examples/verify') {
+          await body(req);
+          const report = await tools.examples.verify(AbortSignal.timeout(config.limits.timeoutMs));
+          return send(res, 200, report);
+        }
+
+        if (req.method === 'DELETE' && /^\/examples\/[a-zA-Z0-9_-]{1,64}$/.test(subPath)) {
+          const id = decodeURIComponent(subPath.split('/')[2]);
+          return send(res, 200, { deleted: await tools.examples.delete(id, AbortSignal.timeout(config.limits.timeoutMs)) });
+        }
+
+        const runMatch = subPath.match(/^\/runs\/([^/]+)(?:\/(report))?$/);
+        if (runMatch && req.method === 'GET') {
+          const id = decodeURIComponent(runMatch[1]);
+          const saved = runs.get(id);
+          if (!saved) throw new RequestError(404, 'RUN_NOT_FOUND');
+          if (!runMatch[2]) return send(res, 200, saved);
+          res.writeHead(200, {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Disposition': `attachment; filename="query-${saved.id.replace(/[^a-zA-Z0-9-]/g, '')}.md"`,
+          });
+          res.end(reportFor(saved));
+          return;
+        }
+
+        const match = subPath.match(/^\/query\/([0-9a-f-]{36})(?:\/(confirm|cancel))?$/);
         const task = match && tasks.get(match[1]);
         if (!task) throw new RequestError(404, 'TASK_NOT_FOUND');
         if (!match[2] && req.method === 'GET') return send(res, 200, view(task));
@@ -175,7 +326,7 @@ export async function apply(ctx: HostContext): Promise<void> {
           return send(res, 200, view(task));
         }
         if (match[2] === 'confirm' && req.method === 'POST') {
-          const { entityId } = await body(req);
+          const { entityId } = await body(req, 8192);
           const selection = task.selection;
           if (!selection) throw new RequestError(409, 'NO_PENDING_SELECTION');
           if (typeof entityId !== 'string' || !selection.candidates.has(entityId)) throw new RequestError(400, 'INVALID_ENTITY');
@@ -186,7 +337,7 @@ export async function apply(ctx: HostContext): Promise<void> {
       } catch (error) {
         if (res.destroyed || res.writableEnded) return;
         const e = error instanceof RequestError ? error : new RequestError(500, 'CODEGRAPH_REQUEST_FAILED');
-        send(res, e.status, { error: { code: e.code } });
+        send(res, e.status, { error: { code: e.code, message: e.message } });
       }
     }
 

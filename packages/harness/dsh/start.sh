@@ -3,9 +3,19 @@ set -euo pipefail
 
 runtime_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 project_dir="$(cd -- "$runtime_dir/../../.." && pwd)"
-checkout="${CODEGRAPH_DSH_ROOT:?Set CODEGRAPH_DSH_ROOT to the built dsh source directory}"
+
+if [[ -z "${CODEGRAPH_DSH_ROOT:-}" && -d "$project_dir/../deepseek-harness" ]]; then
+  CODEGRAPH_DSH_ROOT="$project_dir/../deepseek-harness"
+fi
+checkout="${CODEGRAPH_DSH_ROOT:?Set CODEGRAPH_DSH_ROOT to the built dsh source directory (e.g. ../deepseek-harness)}"
 checkout="$(cd -- "$checkout" && pwd)"
-node_bin="${CODEGRAPH_NODE:-node}"
+
+if [[ -z "${CODEGRAPH_NODE:-}" && -x "$checkout/.course-node/bin/node" ]]; then
+  node_bin="$checkout/.course-node/bin/node"
+else
+  node_bin="${CODEGRAPH_NODE:-node}"
+fi
+
 cd "$project_dir"
 
 export DSH_HOME="${CODEGRAPH_DSH_HOME:-$project_dir/.runtime/dsh-home}"
