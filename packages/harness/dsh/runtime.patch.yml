@@ -1,0 +1,3 @@
+- insert:
+    - id: codegraph-runtime
+      name: ./runtime.ts

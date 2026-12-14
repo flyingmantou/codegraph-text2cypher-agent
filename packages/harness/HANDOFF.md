@@ -2,13 +2,13 @@
 
 你负责 packages/harness/，以及根工程配置、contracts/、docs/、scripts/。精确清单由本包外层 HANDOFF-yi-zhenyu.json 和根 ownership.json 给出。先读根AGENTS和docs/module-plan.md。
 
-## 模块交付
+## 中期交付
 
-- 独立工作台runtime按版本化Skill阶段运行；真实模型规划/生成；实体确认、预算、超时、修复、来源和用量记录。
-- dsh插件直接注册7工具及Skill，设置guard/状态/可信确认接口；不再转发整条后端查询。
-- HTTP服务与模型配置、共享接口、集成检查、四包打包、CI及Docker说明。
+- 宿主源码调研与课题查询流程设计，梳理会话、模型、Skill、工具和原生 Web 的接入点。
+- 插件入口、启动配置样例以及模拟宿主测试，覆盖 Skill 和工具注册、候选确认、超时与取消。
+- 独立工作台原型、模型规划与 Cypher 生成适配、公共契约及集成脚本。
 
-真实dsh宿主尚未加载；原生dsh UI的歧义确认需对接controller。项目Web使用standalone-workbench，不能把它说成已运行的dsh Web。API真实请求已尝试但DNS失败；在线成功仍待验收。课程Neo4j未提供。
+独立工作台使用人工图谱和规则模式演示。真实宿主加载、模型 API 和课程 Neo4j 的共同验收列入下一阶段。
 
 ## 接收与提交
 
@@ -18,4 +18,8 @@
 4. `node scripts/check-ownership.ts --owner yi-zhenyu --list` 获取文件，按明确路径暂存；`--staged`检查。包外HANDOFF JSON不提交。
 5. 按本人身份和实际时间提交，不伪造开发或评审；让同学实际审查后合并。当前包没有执行Git写操作。
 
-需要补验：正常终端启动npm start并浏览器操作；运行scripts/test-live.command获取真实API响应；按dsh/README加载宿主；提供课程图谱后验证Schema和示例。保留真实版本和失败记录。
+## 课题 dsh 联调
+
+使用 [宿主接入说明](dsh/README.md) 启动课题查询服务。易震宇负责查询会话、Skill 与工具编排、模型接入和 Web 接口。严喆瀚接入课程 Neo4j 并核对返回路径，王雯迪根据接口接入课题页面。
+
+联调题使用「`getAllFood` 方法调用了哪些下游服务？」和「列出所有微服务」，分别检查多跳路径与无指定实体查询。记录模型、Schema、Cypher 和执行证据。然后核对候选确认与取消，补齐批量、示例维护和页面集成。

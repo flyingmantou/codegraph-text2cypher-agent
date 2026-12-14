@@ -44,3 +44,7 @@ complexity=simple/medium/hard；question为1–2000字符，JSON请求体64KiB�
 QueryResponse保留status、summary、queries、result、trace、usage、examplesUsed、candidates、warnings、source；新增plan、evidenceIds、reportMarkdown。来源包括graph/model/graphVersion/modelName/skillVersion/runtime。模型用量可能不完整，不能把未知费用写成零。
 
 HTTP仅接受本机Host与同源请求，无跨域放行；最多2个修改请求并行，默认60秒真实模型总时限。Docker绑定0.0.0.0需显式ALLOW_CONTAINER_BIND=1并将容器端口映射到宿主127.0.0.1。密钥不经Web请求传输。
+
+## 课题 dsh API
+
+课题查询宿主的接口和会话状态见 [dsh 接入说明](../packages/harness/dsh/README.md#web-接入)。本页其余 HTTP 路径用于独立工作台。

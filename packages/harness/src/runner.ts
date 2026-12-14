@@ -14,21 +14,29 @@ function safeError(error:unknown,signal:AbortSignal){
  const messages:Record<string,string>={UNSAFE_REQUEST:'只读图谱任务不执行数据修改',INVALID_REQUEST:'输入不符合查询约定',UNSUPPORTED_DEMO_QUERY:'规则演示需要明确实体名称或支持的筛选问法',INVALID_ENTITY:'所选实体不属于本次候选',QUERY_VALIDATION_FAILED:'查询未通过校验，已停止执行',MODEL_NOT_CONFIGURED:'尚未配置服务端模型凭据',MODEL_BUDGET_EXCEEDED:'模型调用次数达到上限',TOOL_BUDGET_EXCEEDED:'工具调用次数达到上限',EVIDENCE_MISSING:'缺少实际执行证据，不能生成结论'};
  return {code,message:messages[code]??'该阶段未完成，请查看错误码并检查运行配置'};
 }
+interface SessionHooks {
+ id: string;
+ progress(response: QueryResponse): void;
+ select(candidates: readonly GraphNode[], signal: AbortSignal): Promise<string>;
+}
 interface BranchState {branch:TaskBranch;query?:QuerySpec;ticket?:string;repairs:number;error?:{code:string;message:string};examples:QueryExample[];}
 
 /** Executes the versioned Skill stages; provider and graph operations remain separate ports. */
-export async function createHarness(options:{tools:ToolService;skill:SkillBundle;config:AgentConfig;limits:Limits;model?:ModelClient}):Promise<AgentPort>{
+export async function createHarness(options:{tools:ToolService;skill:SkillBundle;config:AgentConfig;limits:Limits;model?:ModelClient;runtime?:string}):Promise<AgentPort & {runSession(request:QueryRequest,signal:AbortSignal,hooks:SessionHooks):Promise<QueryResponse>}>{
  const {tools,skill,config,limits}=options;
  if(JSON.stringify(skill.stages)!==JSON.stringify(STAGES))throw fail('INVALID_SKILL_WORKFLOW','关键校验阶段不能缺失或重排');
  const model=options.model??createModelClient(config);
- async function run(request:QueryRequest,external?:AbortSignal):Promise<QueryResponse>{
+ async function run(request:QueryRequest,external?:AbortSignal,hooks?:SessionHooks):Promise<QueryResponse>{
   const signal=external?AbortSignal.any([external,AbortSignal.timeout(limits.timeoutMs)]):AbortSignal.timeout(limits.timeoutMs);
-  const response:QueryResponse={id:randomUUID(),question:typeof request?.question==='string'?request.question.trim():'',status:'failed',summary:'',createdAt:new Date().toISOString(),source:{graph:config.graphMode,model:config.modelMode,graphVersion:'unknown',modelName:config.modelName,skillVersion:skill.version,runtime:'standalone-workbench'},queries:[],result:empty(),trace:[],usage:{modelCalls:0,toolCalls:0,promptTokens:0,completionTokens:0,estimatedCostCny:config.modelMode==='demo'?0:null},examplesUsed:[],candidates:[],warnings:[],evidenceIds:[]};
+  const response:QueryResponse={id:hooks?.id??randomUUID(),question:typeof request?.question==='string'?request.question.trim():'',status:'failed',summary:'',createdAt:new Date().toISOString(),source:{graph:config.graphMode,model:config.modelMode,graphVersion:'unknown',modelName:config.modelName,skillVersion:skill.version,runtime:options.runtime??'standalone-workbench'},queries:[],result:empty(),trace:[],usage:{modelCalls:0,toolCalls:0,promptTokens:0,completionTokens:0,estimatedCostCny:config.modelMode==='demo'?0:null},examplesUsed:[],candidates:[],warnings:[],evidenceIds:[]};
   if(config.graphMode==='fixture')response.warnings.push('人工样例图谱，不代表课程真实数据。');
   if(config.modelMode==='demo')response.warnings.push('规则演示模式，未调用大模型。');
   let schema:GraphSchema;let plan:TaskPlan;let entity:GraphNode|undefined;let stopped=false;let usageComplete=true;
   let branches:BranchState[]=[];const evidence:ExecutionEvidence[]=[];
-  const trace=(stage:string,status:'ok'|'error'|'skipped',message:string,started:number)=>response.trace.push({stage,status,message,durationMs:Math.round(performance.now()-started)});
+  const trace=(stage:string,status:'ok'|'error'|'skipped',message:string,started:number)=>{
+   response.trace.push({stage,status,message,durationMs:Math.round(performance.now()-started)});
+   hooks?.progress(response);
+  };
   const call=async<T>(name:string,args:Record<string,unknown>):Promise<T>=>{
    signal.throwIfAborted();
    if((response.usage.toolCalls??0)>=(limits.maxToolCalls??40))throw fail('TOOL_BUDGET_EXCEEDED','工具预算已用尽');
@@ -73,7 +81,15 @@ export async function createHarness(options:{tools:ToolService;skill:SkillBundle
     if(!candidates.length){response.status='empty';response.summary='未找到匹配实体，请检查名称或使用更明确的实体标识。';stopped=true;return;}
     if(request.entityId){entity=candidates.find(c=>c.id===request.entityId);if(!entity)throw fail('INVALID_ENTITY','实体不是本问题候选');}
     else if(candidates.length===1)entity=candidates[0];
-    else{response.status='needs_clarification';response.candidates=candidates;response.summary='存在多个匹配实体，请选择后继续。';stopped=true;}
+    else{
+     response.status='needs_clarification';response.candidates=candidates;response.summary='存在多个匹配实体，请选择后继续。';
+     if(!hooks){stopped=true;return;}
+     const id=await hooks.select(candidates,signal);
+     signal.throwIfAborted();
+     entity=candidates.find(c=>c.id===id);
+     if(!entity)throw fail('INVALID_ENTITY','实体不是本问题候选');
+     response.status='failed';response.candidates=[];response.summary='';
+    }
    },
    async examples(){
     for(const b of branches){
@@ -98,9 +114,22 @@ export async function createHarness(options:{tools:ToolService;skill:SkillBundle
     const failed=branches.filter(b=>b.error).length;
     response.status=failed||response.result.truncated?'partial':response.result.rows.length?'success':'empty';
     response.summary=`${failed?'部分子任务完成。':''}查询返回 ${response.result.rows.length} 条记录、${response.result.graph.nodes.length} 个节点和 ${response.result.graph.edges.length} 条关系。${response.result.truncated?'结果达到上限，不能视为完整集合。':''}`;
-    if(config.modelMode!=='demo')response.warnings.push('执行成功不等于查询语义正确，请核对实体、方向与证据。');
+    if(config.modelMode!=='demo'&&!model.summarize)response.warnings.push('执行成功不等于查询语义正确，请核对实体、方向与证据。');
    },
-   async report(){const r=await call<{markdown:string}>('export_report',{question:response.question,executionIds:evidence.map(e=>e.executionId)});response.reportMarkdown=r.markdown;},
+   async report(){
+    if (model.summarize && response.status !== 'empty') {
+     const started = performance.now();
+     try {
+      response.summary = await modelCall(()=>model.summarize!({question:response.question,result:response.result,evidenceIds:response.evidenceIds!,status:response.status},signal));
+      trace('answer','ok','已根据查询结果生成回答',started);
+     } catch(error) {
+      if(signal.aborted)throw error;
+      response.status='partial';
+      response.error=safeError(error,signal);
+      trace('answer','error',response.error.code,started);
+     }
+    }
+    const r=await call<{markdown:string}>('export_report',{question:response.question,executionIds:evidence.map(e=>e.executionId)});response.reportMarkdown=r.markdown;},
   };
   try{
    for(const stage of skill.stages){if(stopped)break;signal.throwIfAborted();const started=performance.now();await stages[stage]();trace(stage,'ok',`Skill 阶段 ${stage} 完成`,started);}
@@ -121,5 +150,5 @@ export async function createHarness(options:{tools:ToolService;skill:SkillBundle
   }
   return response;
  }
- return {run,listExamples:()=>tools.examples.list(),searchExamples:(q,c)=>tools.examples.search(q,c,false),upsertExample:v=>tools.examples.upsert(v),deleteExample:id=>tools.examples.delete(id),verifyExamples:()=>tools.examples.verify()};
+ return {run,runSession:(request,signal,hooks)=>run(request,signal,hooks),listExamples:()=>tools.examples.list(),searchExamples:(q,c)=>tools.examples.search(q,c,false),upsertExample:v=>tools.examples.upsert(v),deleteExample:id=>tools.examples.delete(id),verifyExamples:()=>tools.examples.verify()};
 }
