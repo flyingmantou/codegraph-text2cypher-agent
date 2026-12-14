@@ -69,6 +69,46 @@ export interface ModelClient {
 
 const failure = (code: string, message: string) => Object.assign(new Error(message), { code });
 
+export const CORE_ENTITY_PROPERTY_KEYS = new Set([
+  '服务名称',
+  '全限定名',
+  '方法名',
+  '类名',
+  '所属类名',
+  'serviceContexts',
+  'API路径',
+  'HTTP方法',
+  '队列名称',
+  '所属服务名',
+  '交换机名称',
+  'nodeId',
+  'caption',
+  // Synthetic fixture compatibility keys
+  '标识',
+  '名称',
+  '所属服务',
+]);
+
+/** Filters out verbose Neo4j AST/bytecode/source-location metadata before serializing entity previews to LLM prompts. */
+export function compactEntityProperties(props: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!props || typeof props !== 'object') return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(props)) {
+    if (!CORE_ENTITY_PROPERTY_KEYS.has(key) || value === undefined || value === null) continue;
+    out[key] = compactCell(value);
+  }
+  return out;
+}
+
+function compactEntityNode(node: GraphNode) {
+  return {
+    id: node.id,
+    label: node.label,
+    name: node.name,
+    properties: compactEntityProperties(node.properties),
+  };
+}
+
 /** Builds a dense, explicit Schema reference highlighting directed edges and list-valued serviceContexts. */
 export function formatSchemaDigest(schema: GraphSchema): string {
   const labelLines = schema.nodeLabels.map(label => {
@@ -291,13 +331,13 @@ export function createQueryModel(json: JsonCall, answerFromEvidence = false): Mo
         {
           question: input.question,
           branch: input.branch,
-          selectedEntity: input.entity,
+          selectedEntity: input.entity ? compactEntityNode(input.entity) : undefined,
           lockedEntityId: input.lockedEntityId ?? null,
           resolvedEntities: (input.resolvedEntities ?? []).map(g => ({
             mention: g.mention,
             resolution: g.resolution,
-            selected: g.selected ? { id: g.selected.id, label: g.selected.label, name: g.selected.name, properties: g.selected.properties } : null,
-            candidatePreview: g.candidates.slice(0, 5).map(c => ({ id: c.id, label: c.label, name: c.name, properties: c.properties })),
+            selected: g.selected ? compactEntityNode(g.selected) : null,
+            candidatePreview: g.candidates.slice(0, 5).map(compactEntityNode),
           })),
           entityTerm: input.entityTerm,
           examples: input.examples.map(e => ({ question: e.question, cypher: e.cypher, parameters: e.parameters, description: e.description })),

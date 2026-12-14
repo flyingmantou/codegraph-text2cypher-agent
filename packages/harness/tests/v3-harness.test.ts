@@ -4,7 +4,7 @@ import { readConfig } from '../src/config.ts';
 import { validatePlan } from '../src/planner.ts';
 import { resolvePlannedEntities } from '../src/entity-resolver.ts';
 import { createHarness, detectReversedRelationshipHint } from '../src/runner.ts';
-import { computeBranchSetComparison, createModelClient, createQueryModel } from '../src/model.ts';
+import { computeBranchSetComparison, compactEntityProperties, createModelClient, createQueryModel } from '../src/model.ts';
 import { createApplication } from '../src/http.ts';
 import { invoke } from './http-harness.ts';
 import { parseDshExampleInput, parseDshQueryRequest, RequestError } from '../dsh/runtime.ts';
@@ -514,4 +514,79 @@ test('dsh runtime preserves selectedEntities, validates ExampleInput, and /api/b
   } finally {
     await app.close();
   }
+});
+
+test('compactEntityProperties strips verbose Neo4j bytecode/source-location metadata from generate prompt payloads', async () => {
+  const bloatedProps = {
+    nodeId: 'm:order:1',
+    全限定名: 'order.service.OrderServiceImpl.payOrder',
+    方法名: 'payOrder',
+    所属类名: 'order.service.OrderServiceImpl',
+    serviceContexts: ['ts-order-service'],
+    声明源码位置: 'src/main/java/order/service/OrderServiceImpl.java:142:5',
+    编译产物: 'target/classes/order/service/OrderServiceImpl.class',
+    definitionScope: 'PUBLIC_INSTANCE_METHOD',
+    未解析调用证据: '[{"bytecodeOffset":44,"rawTarget":"..."}]'.repeat(20),
+    moduleId: 'ts-order-service',
+  };
+
+  const trimmed = compactEntityProperties(bloatedProps);
+  assert.deepEqual(trimmed, {
+    nodeId: 'm:order:1',
+    全限定名: 'order.service.OrderServiceImpl.payOrder',
+    方法名: 'payOrder',
+    所属类名: 'order.service.OrderServiceImpl',
+    serviceContexts: ['ts-order-service'],
+  });
+
+  const bloatedNode: GraphNode = {
+    id: '4:abc:101',
+    label: '方法',
+    name: 'order.service.OrderServiceImpl.payOrder',
+    properties: bloatedProps,
+  };
+
+  let capturedGeneratePayload: any;
+  const usage = { promptTokens: 20, completionTokens: 10, complete: true };
+  const queryModel = createQueryModel(async (_sys, data: any) => {
+    capturedGeneratePayload = data;
+    return {
+      value: {
+        cypher: 'MATCH (m:方法)-[:归属于]->(c:类) WHERE m.全限定名 = $method RETURN c.全限定名 AS answer LIMIT $limit',
+        parameters: { method: bloatedNode.name, limit: 100 },
+      },
+      usage,
+    };
+  }, false);
+
+  await queryModel.generate(
+    {
+      question: 'payOrder 归属于哪个类？',
+      schema: courseSchema,
+      skill,
+      branch: { id: 'b1', category: 'entity', purpose: '查询所属类' },
+      entity: bloatedNode,
+      resolvedEntities: [
+        {
+          mention: 'payOrder',
+          expectedLabel: '方法',
+          resolution: 'unique',
+          selected: bloatedNode,
+          candidates: [bloatedNode],
+        },
+      ],
+      entityTerm: 'payOrder',
+      examples: [],
+      limits: { maxRows: 100, maxDepth: 5, timeoutMs: 5000, maxRepairs: 2, maxModelCalls: 10 },
+    },
+    AbortSignal.timeout(2000),
+  );
+
+  const serializedPromptData = JSON.stringify(capturedGeneratePayload);
+  for (const forbiddenMeta of ['声明源码位置', '编译产物', 'definitionScope', '未解析调用证据', 'bytecodeOffset', 'moduleId']) {
+    assert.equal(serializedPromptData.includes(forbiddenMeta), false, `${forbiddenMeta} leaked into generate prompt`);
+  }
+  assert.deepEqual(capturedGeneratePayload.selectedEntity.properties, trimmed);
+  assert.deepEqual(capturedGeneratePayload.resolvedEntities[0].selected.properties, trimmed);
+  assert.deepEqual(capturedGeneratePayload.resolvedEntities[0].candidatePreview[0].properties, trimmed);
 });
