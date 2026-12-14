@@ -1,9 +1,9 @@
 {
   "name": "codegraph-text2cypher-agent",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Four-module Text2Cypher codegraph query agent on DeepSeek Harness and Neo4j",
+  "description": "Course-ready four-module Text2Cypher codegraph query agent on DeepSeek Harness and Neo4j (Contract v3.0.0)",
   "engines": {
     "node": ">=24.22.3"
   },

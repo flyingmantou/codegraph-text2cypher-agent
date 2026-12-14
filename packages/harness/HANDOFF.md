@@ -1,25 +1,35 @@
-# 易震宇：Harness 与集成交接
+# 易震宇：Harness 与集成模块说明与交接规范 (v3.0)
 
-你负责 packages/harness/，以及根工程配置、contracts/、docs/、scripts/。精确清单由本包外层 HANDOFF-yi-zhenyu.json 和根 ownership.json 给出。先读根AGENTS和docs/module-plan.md。
+本模块由 **易震宇** 负责，独占 `packages/harness/` 以及根工程公共契约 `contracts/index.ts`、集成脚本 `scripts/` 与工程文档 `docs/`。
 
-## 中期交付
+## 一、v3.0 核心重构成果
 
-- 宿主源码调研与课题查询流程设计，梳理会话、模型、Skill、工具和原生 Web 的接入点。
-- 插件入口、启动配置样例以及模拟宿主测试，覆盖 Skill 和工具注册、候选确认、超时与取消。
-- 独立工作台原型、模型规划与 Cypher 生成适配、公共契约及集成脚本。
+1. **公共契约升级（`contracts/index.ts` v3.0.0）**
+   - 引入 `PlannedEntity`、`ResolvedEntityGroup`、`BranchOutcome`、`selectedEntities` 与 `courseSeedPath`，在完全向后兼容 v2 接口的前提下，解除了单实体字符串与固定双分支硬编码限制。
+2. **多实体与灵活有界多分支规划器（`packages/harness/src/planner.ts`）**
+   - 自动拆分多实体提及（如 `food_delivery, email` 或双微服务对比），支持 $1 \sim 4$ 个携带 `group` 标签（`REST` / `MQ` / 服务名）的子查询分支。
+3. **四态智能实体消歧网关（`packages/harness/src/entity-resolver.ts`）**
+   - 精准区分：① 唯一精确节点绑定（`unique`）；② 跨服务同名基础设施组件逻辑组（`logical_group`，如多服务下的 `email`、`food_delivery` 消息队列，免弹窗直接按名称聚合）；③ 真同名代码符号歧义（`ambiguous`，挂起会话返回全限定名候选供用户确认）；④ 预检索未命中软回退（`unmatched_fallback`，在真实模型模式下继续推进 Schema 属性参数化查询，彻底消除“未命中即提前终止”的故障）。
+4. **两级自愈纠错与无损证据总结（`packages/harness/src/runner.ts` + `src/model.ts`）**
+   - 默认切换至 `deepseek-chat`，自动生成包含有向边三元组与 `方法.serviceContexts` 定律的 Schema 结构摘要；
+   - Level-1 修复将校验器与 Neo4j `EXPLAIN` 的详细错误原因回传给生成模型；Level-2 自检在 0 行结果时自动检测是否写反了 Schema 中的有向关系边；
+   - 解除 `summarize` 阶段 30 行采样硬截断，对 $\le \text{maxRows}$（100 行）的结果全量紧凑投影，并基于 `branchOutcomes` 准确输出空分支（如 `REST：无结果`）与双服务交集/差集结论。
+5. **统一 Web 与 `dsh` 宿主 HTTP 网关（`src/http.ts` + `dsh/runtime.ts`）**
+   - 统一暴露单题同步查询、异步任务轮询/候选确认/取消、最多 **30 题**批量查询、知识库增删改验与 Markdown 报告下载接口。
 
-独立工作台使用人工图谱和规则模式演示。真实宿主加载、模型 API 和课程 Neo4j 的共同验收列入下一阶段。
+## 二、与其他三位成员的接口边界
 
-## 接收与提交
+- **对严喆瀚（`packages/tools/`）**：仅通过 `ToolService` 调用 7 个受控工具（`get_schema`、`resolve_entities`、`search_examples`、`validate_query`、`execute_query`、`merge_results`、`export_report`），不直接接触 `neo4j-driver`。
+- **对徐家乐（`packages/skills/`）**：通过 `loadSkillBundle()` 读取 `SKILL.md` v3.0、阶段契约以及离线/真实双源示例库路径（`seedPath` / `courseSeedPath`），向 `evaluate-course.ts` 输出标准 `QueryResponse`。
+- **对王雯迪（`apps/web/`）**：提供同源 `/api/*` REST JSON 接口与 `apps/web/public/` 静态资源服务。
 
-1. 在完整四包合并目录运行 npm test、npm run check:integration、npm run verify:examples、npm run check:ownership。
-2. 在已有GitHub仓库新建自己的功能分支，仅复制本人文件；先比较仓库README及他人修改，勿覆盖用户已有工作。
-3. 公共contracts与根工程基础先合入集成分支；B/C/D模块随后接入；本模块runtime依赖B/C，完整运行须等模块齐全。
-4. `node scripts/check-ownership.ts --owner yi-zhenyu --list` 获取文件，按明确路径暂存；`--staged`检查。包外HANDOFF JSON不提交。
-5. 按本人身份和实际时间提交，不伪造开发或评审；让同学实际审查后合并。当前包没有执行Git写操作。
+## 三、分步提交检查命令
 
-## 课题 dsh 联调
+```sh
+# 仅列出本人负责的文件清单
+node scripts/check-ownership.ts --owner yi-zhenyu --list
 
-使用 [宿主接入说明](dsh/README.md) 启动课题查询服务。易震宇负责查询会话、Skill 与工具编排、模型接入和 Web 接口。严喆瀚接入课程 Neo4j 并核对返回路径，王雯迪根据接口接入课题页面。
-
-联调题使用「`getAllFood` 方法调用了哪些下游服务？」和「列出所有微服务」，分别检查多跳路径与无指定实体查询。记录模型、Schema、Cypher 和执行证据。然后核对候选确认与取消，补齐批量、示例维护和页面集成。
+# 暂存本人改动后执行归属门禁检查
+git add contracts packages/harness docs scripts README.md package.json ownership.json
+node scripts/check-ownership.ts --owner yi-zhenyu --staged
+```
