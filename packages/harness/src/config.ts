@@ -90,7 +90,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
             ? (env.GLM_MODEL ?? 'glm-5.3')
             : modelMode === 'kimi'
               ? (env.KIMI_MODEL ?? 'kimi-k2-0711-preview')
-              : (env.DEEPSEEK_MODEL ?? 'deepseek-chat'),
+              : (env.DEEPSEEK_MODEL ?? 'deepseek-flash'),
       apiKey,
       apiBaseUrl:
         modelMode === 'glm'

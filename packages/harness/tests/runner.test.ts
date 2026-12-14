@@ -69,7 +69,7 @@ test('live adapter follows provider JSON protocol and repairs invalid queries wi
   const agent=await createHarness({tools:app.tools,skill:app.skill,config:app.config,limits,model:createModelClient(app.config,mock)});
   const r=await agent.run({question:'查询 getAllFood 方法'});assert.equal(r.status,'success');assert.equal(r.usage.modelCalls,3);assert.equal(r.usage.promptTokens,30);
   assert.ok(r.trace.some(t=>t.stage==='repair_generation'));assert.equal(r.trace.filter(t=>t.stage==='execute_query').length,1);
-  for(const body of requests){assert.deepEqual(body.thinking,{type:'disabled'});assert.equal(body.response_format.type,'json_object');assert.ok(body.messages[0].content.includes(app.skill.instructions));assert.ok(!body.messages[0].content.includes(app.config.apiKey!));}
+  for(const body of requests){assert.equal(body.thinking,undefined);assert.equal(body.response_format.type,'json_object');assert.ok(body.messages[0].content.includes(app.skill.instructions));assert.ok(!body.messages[0].content.includes(app.config.apiKey!));}
  }finally{await app.close();}
 });
 

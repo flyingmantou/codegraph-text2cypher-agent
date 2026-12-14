@@ -4,11 +4,12 @@ import { readConfig } from '../src/config.ts';
 import { validatePlan } from '../src/planner.ts';
 import { resolvePlannedEntities } from '../src/entity-resolver.ts';
 import { createHarness, detectReversedRelationshipHint } from '../src/runner.ts';
-import { createModelClient, createQueryModel } from '../src/model.ts';
+import { computeBranchSetComparison, createModelClient, createQueryModel } from '../src/model.ts';
 import { createApplication } from '../src/http.ts';
 import { invoke } from './http-harness.ts';
 import { parseDshExampleInput, parseDshQueryRequest, RequestError } from '../dsh/runtime.ts';
-import type { AgentConfig, GraphNode, GraphSchema, Limits, QueryResponse, SkillBundle, ToolService } from '../../../contracts/index.ts';
+import { analyzeCourseEvaluationReport } from '../../../scripts/analyze-course-eval.ts';
+import type { AgentConfig, BranchOutcome, GraphNode, GraphSchema, Limits, QueryResponse, SkillBundle, ToolService } from '../../../contracts/index.ts';
 
 const courseSchema: GraphSchema = {
   version: 'neo4j-schema-9a5336a81216',
@@ -140,7 +141,7 @@ test('Harness v3 solves S1 41-row lossless summary, logical queue groups, unmatc
     };
   }, true);
 
-  const config: AgentConfig = { graphMode: 'neo4j', modelMode: 'deepseek', modelName: 'deepseek-chat', answerFromEvidence: true };
+  const config: AgentConfig = { graphMode: 'neo4j', modelMode: 'deepseek', modelName: 'deepseek-flash', answerFromEvidence: true };
   const harness = await createHarness({ tools, skill, config, limits, model });
 
   const s1 = await harness.run({ question: '列出图谱中登记的全部微服务名称。' });
@@ -163,7 +164,10 @@ test('Harness v3 solves S1 41-row lossless summary, logical queue groups, unmatc
   assert.equal(h7.branchOutcomes?.[1]?.status, 'ok');
 });
 
-test('Neo4j default MAX_MODEL_CALLS=10 completes 2-branch + 2+1 repairs + summarize without MODEL_BUDGET_EXCEEDED, and supports Kimi payload', async () => {
+test('Neo4j default MAX_MODEL_CALLS=10 and DeepSeek default deepseek-flash complete 2-branch + 2+1 repairs + summarize, and support Kimi', async () => {
+  const dsCfg = readConfig({ MODEL_MODE: 'deepseek', DEEPSEEK_API_KEY: 'DS_TEST_TOKEN' });
+  assert.equal(dsCfg.agent.modelName, 'deepseek-flash');
+
   const neoCfg = readConfig({
     GRAPH_MODE: 'neo4j',
     NEO4J_URI: 'bolt://127.0.0.1:7687',
@@ -176,7 +180,6 @@ test('Neo4j default MAX_MODEL_CALLS=10 completes 2-branch + 2+1 repairs + summar
   assert.equal(neoCfg.agent.modelMode, 'kimi');
   assert.equal(neoCfg.agent.apiBaseUrl, 'https://api.moonshot.cn/v1');
 
-  // Ensure Kimi/DeepSeek requests omit non-standard `thinking` field while GLM includes it
   const sentBodies: Record<string, unknown>[] = [];
   const fakeFetch: typeof fetch = async (_url, init) => {
     sentBodies.push(JSON.parse(String(init?.body)));
@@ -190,8 +193,6 @@ test('Neo4j default MAX_MODEL_CALLS=10 completes 2-branch + 2+1 repairs + summar
   await createModelClient({ ...neoCfg.agent, modelMode: 'glm', modelName: 'glm-5.3' }, fakeFetch).plan('列出全部微服务', courseSchema, skill, AbortSignal.timeout(3000));
   assert.equal('thinking' in sentBodies[1], true);
 
-  // Simulate 2 branches where branch-1 needs 2 validation repairs (3 gens) and branch-2 needs 1 repair (2 gens):
-  // Total model calls = 1 (plan) + 3 (branch-1) + 2 (branch-2) + 1 (summarize) = 7 (> old limit 6, <= new limit 10).
   const branchAttempts: Record<string, number> = {};
   let ticketSeq = 0;
   const tools: ToolService = {
@@ -265,6 +266,100 @@ test('Neo4j default MAX_MODEL_CALLS=10 completes 2-branch + 2+1 repairs + summar
   assert.ok(res.summary.includes('svc-tk-1') && res.summary.includes('svc-tk-2'));
 });
 
+test('deterministic setComparison precomputes intersection and difference for two-service comparison branches and omits on REST/MQ branches', async () => {
+  const mqCompareBranches: BranchOutcome[] = [
+    {
+      branchId: 'b1',
+      group: 'ts-food-service',
+      category: 'mq',
+      purpose: 'food queues',
+      status: 'ok',
+      rowCount: 2,
+      rows: [{ _group: 'ts-food-service', queue: 'email' }, { _group: 'ts-food-service', queue: 'food_delivery' }],
+    },
+    {
+      branchId: 'b2',
+      group: 'ts-other-service',
+      category: 'mq',
+      purpose: 'other queues',
+      status: 'ok',
+      rowCount: 2,
+      rows: [{ _group: 'ts-other-service', queue: 'email' }, { _group: 'ts-other-service', queue: 'order_cancel' }],
+    },
+  ];
+  const cmp = computeBranchSetComparison(mqCompareBranches);
+  assert.deepEqual(cmp, {
+    groups: ['ts-food-service', 'ts-other-service'],
+    firstItems: ['email', 'food_delivery'],
+    secondItems: ['email', 'order_cancel'],
+    intersection: ['email'],
+    onlyInFirst: ['food_delivery'],
+    onlyInSecond: ['order_cancel'],
+  });
+
+  // REST + MQ have different categories (`downstream` vs `mq`) -> must NOT produce setComparison
+  const restMqBranches: BranchOutcome[] = [
+    { branchId: 'b1', group: 'REST', category: 'downstream', purpose: 'rest', status: 'ok', rowCount: 1, rows: [{ answer: 'svc-a' }] },
+    { branchId: 'b2', group: 'MQ', category: 'mq', purpose: 'mq', status: 'ok', rowCount: 1, rows: [{ answer: 'svc-b' }] },
+  ];
+  assert.equal(computeBranchSetComparison(restMqBranches), undefined);
+
+  // Verify model.summarize injects `setComparison` into the prompt payload AND plan prompt contains M11/M5 rules
+  let planSystemPrompt = '';
+  let summarizeUserPayload: any;
+  const usage = { promptTokens: 5, completionTokens: 5, complete: true };
+  const queryModel = createQueryModel(async (sys, data: any) => {
+    if (data.schemaSource) {
+      planSystemPrompt = sys;
+      return { value: { category: 'mq', entityTerm: 'food_delivery', branches: [{ id: 'b1', category: 'mq', purpose: 'count' }] }, usage };
+    }
+    summarizeUserPayload = data;
+    return { value: { answer: '交集 email，仅后者 order_cancel', evidenceIds: ['ev-1'] }, usage };
+  }, true);
+
+  await queryModel.plan('food_delivery 和 email 连到多少不同消费方法', courseSchema, skill, AbortSignal.timeout(2000));
+  assert.ok(planSystemPrompt.includes('IN $queues') && planSystemPrompt.includes('严禁拆成 2 个分支'));
+  assert.ok(planSystemPrompt.includes('"downstream"') && planSystemPrompt.includes('严禁设为 `"entity"`'));
+
+  await queryModel.summarize!(
+    {
+      question: '比较两个服务的队列',
+      result: { columns: ['queue'], rows: [{ queue: 'email' }], graph: { nodes: [], edges: [] }, truncated: false, durationMs: 5 },
+      evidenceIds: ['ev-1'],
+      status: 'success',
+      branchOutcomes: mqCompareBranches,
+    },
+    AbortSignal.timeout(2000),
+  );
+  assert.deepEqual(summarizeUserPayload.setComparison, cmp);
+
+  // Verify analyzeCourseEvaluationReport summarizes S/M/H tiers and flags multi-branch medium items
+  const analyzed = analyzeCourseEvaluationReport(
+    {
+      createdAt: '2026-12-14T06:08:14.057Z',
+      model: 'deepseek/deepseek-flash',
+      total: 3,
+      passed: 3,
+      partial: 0,
+      failed: 0,
+      courseGrade: 'D',
+      totalPromptTokens: 300,
+      totalCompletionTokens: 60,
+      exampleHits: 3,
+      grades: [
+        { id: 'S1', complexity: 'simple', question: 'q1', decision: 'passed', status: 'success', executed: true, elapsedMs: 1000, modelCalls: 3, promptTokens: 100, completionTokens: 20, examplesUsed: ['e1'], missingExpected: [], cyphers: ['MATCH (n) RETURN n LIMIT 10'], summary: 'ok' },
+        { id: 'M11', complexity: 'medium', question: 'q2', decision: 'passed', status: 'success', executed: true, elapsedMs: 2000, modelCalls: 4, promptTokens: 100, completionTokens: 20, examplesUsed: ['e2'], missingExpected: [], cyphers: ['c1', 'c2'], summary: 'ok' },
+        { id: 'H1', complexity: 'hard', question: 'q3', decision: 'passed', status: 'success', executed: true, elapsedMs: 3000, modelCalls: 4, promptTokens: 100, completionTokens: 20, examplesUsed: ['e3'], missingExpected: [], cyphers: ['c1', 'c2'], summary: 'ok' },
+      ],
+    },
+    'sample-eval.json',
+  );
+  assert.equal(analyzed.tiers.simple.passed, 1);
+  assert.equal(analyzed.tiers.medium.multiBranchCount, 1);
+  assert.equal(analyzed.flaggedQuestions.length, 1);
+  assert.equal(analyzed.flaggedQuestions[0].id, 'M11');
+});
+
 test('chosenId does not lock global lockedEntityId on multi-entity or 微服务 queries, and detectReversedRelationshipHint catches <-[:rel]-', async () => {
   const svcA: GraphNode = { id: '4:svc:food', label: '微服务', name: 'ts-food-service', properties: { 服务名称: 'ts-food-service' } };
   const svcB: GraphNode = { id: '4:svc:pres', label: '微服务', name: 'ts-preserve-service', properties: { 服务名称: 'ts-preserve-service' } };
@@ -273,7 +368,6 @@ test('chosenId does not lock global lockedEntityId on multi-entity or 微服务 
 
   const dummyResponse = () => ({ status: 'failed', summary: '', candidates: [], warnings: [] } as unknown as QueryResponse);
 
-  // 1. Single `微服务` chosenId on Neo4j must NOT set lockedEntityId (since MQ/API queries filter via `serviceContexts`)
   const singleServiceGate = await resolvePlannedEntities({
     plan: {
       category: 'combined',
@@ -292,7 +386,6 @@ test('chosenId does not lock global lockedEntityId on multi-entity or 微服务 
   assert.equal(singleServiceGate.primaryEntity?.id, svcA.id);
   assert.equal(singleServiceGate.lockedEntityId, undefined);
 
-  // 2. Multi-entity (`planned.length === 2`) chosenId on `方法` must NOT lock global single lockedEntityId
   const multiEntityGate = await resolvePlannedEntities({
     plan: {
       category: 'impact',
@@ -315,7 +408,6 @@ test('chosenId does not lock global lockedEntityId on multi-entity or 微服务 
   assert.equal(multiEntityGate.resolved.length, 2);
   assert.equal(multiEntityGate.lockedEntityId, undefined);
 
-  // 3. Single `方法` chosenId on Neo4j DOES lock lockedEntityId
   const singleMethodGate = await resolvePlannedEntities({
     plan: {
       category: 'entity',
@@ -332,7 +424,6 @@ test('chosenId does not lock global lockedEntityId on multi-entity or 微服务 
   });
   assert.equal(singleMethodGate.lockedEntityId, methodA.id);
 
-  // 4. Reverse arrow `<-[:归属于]-` detection
   const backwardReversed = detectReversedRelationshipHint('MATCH (m:方法)<-[:归属于]-(c:类) RETURN c LIMIT 10', courseSchema);
   assert.ok(backwardReversed?.includes('(方法)-[:归属于]->(类)'), backwardReversed);
   const backwardValid = detectReversedRelationshipHint('MATCH (c:类)<-[:归属于]-(m:方法) RETURN c LIMIT 10', courseSchema);
@@ -340,7 +431,6 @@ test('chosenId does not lock global lockedEntityId on multi-entity or 微服务 
 });
 
 test('dsh runtime preserves selectedEntities, validates ExampleInput, and /api/batch does not misreport outer 408 past single timeoutMs', async () => {
-  // 1. dsh parseDshQueryRequest preserves selectedEntities and rejects malformed entries
   const parsed = parseDshQueryRequest({
     question: ' 比较两个同名方法 ',
     complexity: 'hard',
@@ -366,7 +456,6 @@ test('dsh runtime preserves selectedEntities, validates ExampleInput, and /api/b
   });
   assert.equal(validEx.id, 'valid-ex-1');
 
-  // 2. /api/batch exceeding 1 * timeoutMs across multiple fast items succeeds with 200 (and internal errors stay 500, not 408)
   const cfg = readConfig({ TIMEOUT_MS: '100' });
   let callIdx = 0;
   const app = await createApplication(cfg, {
@@ -407,7 +496,6 @@ test('dsh runtime preserves selectedEntities, validates ExampleInput, and /api/b
     },
   });
   try {
-    // 3 items * 45ms = ~135ms > single TIMEOUT_MS (100ms), yet each item < 100ms -> must return 200 OK
     const okBatch = await invoke(app.server, '/api/batch', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -416,7 +504,6 @@ test('dsh runtime preserves selectedEntities, validates ExampleInput, and /api/b
     assert.equal(okBatch.status, 200);
     assert.equal((await okBatch.json()).results.length, 3);
 
-    // 3 items where 3rd crashes at ~135ms > single TIMEOUT_MS (100ms) -> must report 500 INTERNAL_ERROR, NOT 408 REQUEST_TIMEOUT
     const crashBatch = await invoke(app.server, '/api/batch', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

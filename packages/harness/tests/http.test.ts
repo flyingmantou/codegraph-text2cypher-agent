@@ -81,9 +81,9 @@ function mockServices() {
 
 const post = (value: unknown) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
 
-test('config keeps platform credentials server-side, defaults DeepSeek to deepseek-chat and validates budgets', () => {
+test('config keeps platform credentials server-side, defaults DeepSeek to deepseek-flash and validates budgets', () => {
   const ds = readConfig({ MODEL_MODE: 'deepseek', DEEPSEEK_API_KEY: 'PRIVATE_DS' });
-  assert.equal(ds.agent.modelName, 'deepseek-chat');
+  assert.equal(ds.agent.modelName, 'deepseek-flash');
   const glm = readConfig({ MODEL_MODE: 'glm', GLM_API_KEY: 'PRIVATE_GLM', DEEPSEEK_API_KEY: 'OTHER_SECRET' });
   assert.equal(glm.agent.apiKey, 'PRIVATE_GLM');
   assert.equal(glm.agent.modelName, 'glm-5.3');
