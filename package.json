@@ -1,9 +1,9 @@
 {
   "name": "codegraph-text2cypher-agent",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Four-module codegraph query workbench for the course midterm",
+  "description": "Four-module Text2Cypher codegraph query agent on DeepSeek Harness and Neo4j",
   "engines": {
     "node": ">=24.22.3"
   },
@@ -12,6 +12,7 @@
     "test": "node scripts/test.mjs",
     "verify:examples": "node --env-file-if-exists=.env scripts/verify-examples.ts",
     "evaluate:dev": "node packages/skills/scripts/evaluate.ts",
+    "evaluate:course": "node --env-file-if-exists=.env packages/skills/scripts/evaluate-course.ts",
     "test:live": "node --env-file-if-exists=.env scripts/test-live.ts",
     "mcp": "node --env-file-if-exists=.env packages/tools/src/mcp.ts",
     "check:ownership": "node scripts/check-ownership.ts",
